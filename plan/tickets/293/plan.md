@@ -208,15 +208,42 @@ and `grpc_health_probe` v0.4.37.
 
 Health checks are labelled `grpc_method="other"` in gRPC's own metrics; `doc/metrics.md` says so.
 
-### Not measured: a kubelet running the probes (Task 8, first measurement)
+### Measured: a kubelet running the probes (Task 8, first measurement)
 
-**Still open, and the plan requires it before merge.** No local cluster was available to the
-implementation session. What the measurement above does show is that `grpc_health_probe`, which
-uses the same grpc-go health client as the kubelet's built-in probe, reads the three names as
-documented. What it does not show is what the kubelet then does: that the liveness forms keep the
-pod, that a `grpc` liveness probe with no service name kills it (finding 1), and what a `grpc`
-liveness probe on `liveness` does to a terminating pod after `enterTerminalState()` (D3). D3 and
-D9 stand as written until that is run.
+Run on a single-node kind cluster (kind 0.24.0, Kubernetes 1.31.0, containerd 1.7.18), with the
+query service started from the shaded jar of this branch in an `eclipse-temurin:21-jre` image, and
+a MongoDB 8.0.6 pod holding a migration claim at version 4 whose `heartbeatSeq` a sidecar
+incremented every 5 s, so that the services waited without reaching the claim wait's deadline.
+Three pods, each with the documented readiness probe (`grpc`, no service, 5 s period, threshold
+1) and one liveness form (10 s period, threshold 3), held in initialization for 262 s:
+
+| liveness probe | restarts in 262 s | Ready while held | after the claim was released |
+|---|---|---|---|
+| `tcpSocket` on the gRPC port | 0 | no | Ready 2 s later, 0 restarts |
+| `grpc`, `service: liveness` | 0 | no | Ready 2 s later, 0 restarts |
+| `grpc`, no service | 5, then `CrashLoopBackOff` | no | Ready only on its next restart |
+
+- The readiness probe's failures read `service unhealthy (responded with "NOT_SERVING")`, and
+  produced no restart.
+- The pod with no service name was killed about every 30 s (`Liveness probe failed: service
+  unhealthy (responded with "NOT_SERVING")`, then `Container query failed liveness probe, will be
+  restarted`). That is finding 1, and the incident, reproduced.
+- The first readiness probes of every pod failed with `failed to connect`: the JVM bound the port
+  about 6 s after the container started (three JVMs starting together on a laptop). The liveness
+  forms have 30 s before they act, so no `startupProbe` was needed here; a node on which the JVM
+  takes longer than that to reach the bind needs `initialDelaySeconds` on the liveness probe.
+- **A terminating pod (D3).** A fourth pod had a `grpc` liveness probe with no service name (5 s
+  period, threshold 3), so the probe failed for as long as the claim was held, and a 75 s
+  `preStop` sleep, so the container stayed up and `NOT_SERVING` after the delete. It was deleted
+  10 s after it started, with one liveness failure recorded. In the following 60 s, twelve probe
+  periods, the kubelet recorded no further liveness failure and did not restart the container;
+  the same probe had killed the undeleted pod above within 30 s. The kubelet does not act on a
+  liveness probe for a terminating pod, so `enterTerminalState()` turning `liveness` to
+  `NOT_SERVING` for the length of the drain costs nothing, and D3 stands as written.
+- Deleting a Ready pod with the `liveness` probe took 1.3 s and recorded no probe failure.
+
+D3 and D9 are unchanged by the measurement, and so is the probe configuration in
+`doc/running.md`.
 
 ### Smaller points
 

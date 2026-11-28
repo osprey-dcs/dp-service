@@ -135,6 +135,9 @@ livenessProbe:
   `failureThreshold × periodSeconds`, however alive the migration is.
 - **The readiness probe fails for as long as initialization takes**, and that is correct: the pod
   is kept out of the Service's endpoints and is not restarted for it.
+- The port is bound a few seconds after the container starts (about 6 s in the measurement on
+  Kubernetes 1.31), and until then every probe fails to connect. The liveness probe above allows
+  30 s; on a node where the JVM starts more slowly than that, add `initialDelaySeconds` to it.
 - `grpc` probes are built into the kubelet from Kubernetes 1.24. Before that, use `tcpSocket` for
   liveness and an `exec` of `grpc_health_probe` for readiness.
 - A probe that still kills the migrating pod is stopped by the migration's takeover limit: after a
