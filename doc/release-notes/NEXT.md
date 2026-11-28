@@ -444,7 +444,8 @@ restart the migrating pod.
   instant of a `SIGTERM`, beside the gRPC server; it now stops after the server has finished its
   calls (up to 30 seconds). One visible effect on the ingestion service: requests arriving on a
   stream that is already open are accepted and stored during that time, where they used to be
-  rejected from the moment of the signal.
+  rejected from the moment of the signal. On Kubernetes, set `terminationGracePeriodSeconds`
+  above the default of 30 so that the handler's own drain, which follows, is not cut off.
 - **Clients see `UNAVAILABLE` with a description** from a service that is starting, where they saw
   a refused connection, which gRPC also reports as `UNAVAILABLE`. Retry handling is unaffected.
 

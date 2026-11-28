@@ -40,12 +40,22 @@ import java.util.Map;
  * <ul>
  *   <li>{@code Check} of a name that was never set ends {@code NOT_FOUND}.</li>
  *   <li>{@code Watch} sends the current status at once ({@code SERVICE_UNKNOWN} for a name never
- *       set), then each change, and stays open until the client cancels.</li>
+ *       set), then each change, and stays open until the client cancels or the service enters
+ *       its terminal state.</li>
  *   <li>{@link #enterTerminalState()} sets every registered name to {@code NOT_SERVING} and
  *       ignores every later change. That includes a name meant to be always {@code SERVING}.</li>
  * </ul>
- * Unlike the stock manager, a new instance has <b>no</b> status for {@code ""}: the stock one
- * starts it at {@code SERVING}, which is the wrong answer for a server that has not initialized.
+ * Two things differ from the stock manager:
+ * <ul>
+ *   <li>A new instance has <b>no</b> status for {@code ""}: the stock one starts it at
+ *       {@code SERVING}, which is the wrong answer for a server that has not initialized.</li>
+ *   <li><b>The terminal state completes every {@code Watch}</b>, and one that arrives afterwards
+ *       is sent the status and completed at once. {@code Server.shutdown()} waits for open
+ *       calls, and a {@code Watch} is the one call here that never ends by itself. Measured
+ *       with one watcher connected (PR #333 review): a stop waited out the whole 30 s
+ *       termination timeout before the handler began to drain, and a failed initialization
+ *       never reached its exit. Do not leave a watcher open past the terminal state.</li>
+ * </ul>
  */
 public final class GrpcHealthService {
 
@@ -211,6 +221,10 @@ public final class GrpcHealthService {
     /**
      * Sets every registered name to {@code NOT_SERVING} for good, so that a process that is
      * shutting down leaves a load balancer's endpoints and cannot be put back by a late change.
+     *
+     * <p>Every open {@code Watch} is then completed, a watcher of a name never set included: an
+     * open one would hold {@code Server.shutdown()} until its client went away. See the class
+     * comment.
      */
     public void enterTerminalState() {
         synchronized (lock) {
@@ -221,6 +235,14 @@ public final class GrpcHealthService {
             for (String service : List.copyOf(statuses.keySet())) {
                 setStatusLocked(service, ServingStatus.NOT_SERVING);
             }
+            for (Watcher watcher : watchers) {
+                try {
+                    watcher.observer().onCompleted();
+                } catch (RuntimeException ex) {
+                    // already cancelled; there is nothing left to complete
+                }
+            }
+            watchers.clear();
         }
     }
 
@@ -264,6 +286,11 @@ public final class GrpcHealthService {
         final Watcher watcher = new Watcher(service, observer);
         synchronized (lock) {
             observer.onNext(statuses.getOrDefault(service, ServingStatus.SERVICE_UNKNOWN));
+            if (terminal) {
+                // No status changes again, and an open stream would hold the server's shutdown.
+                observer.onCompleted();
+                return;
+            }
             watchers.add(watcher);
         }
         if (observer instanceof ServerCallStreamObserver<ServingStatus> serverObserver) {

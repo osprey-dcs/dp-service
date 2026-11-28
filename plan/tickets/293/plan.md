@@ -245,6 +245,25 @@ Three pods, each with the documented readiness probe (`grpc`, no service, 5 s pe
 D3 and D9 are unchanged by the measurement, and so is the probe configuration in
 `doc/running.md`.
 
+### Found in the review of PR #333 (changes D3 and D5)
+
+- **A health `Watch` held the server's shutdown.** `Server.shutdown()` waits for open calls and
+  a `Watch` stays open until its client cancels. Measured with one watcher of `""` connected:
+  after a failed initialization `exitProcess` was not called within 20 s, and was called only
+  when the client disconnected (D5's exit depends on the server terminating); and `stopServer()`
+  on a ready server took 30,005 ms, the whole termination timeout, before the handler drain.
+  - `failInitialization()` now calls `shutdownNow()`. The gate never opened, so only health
+    calls can be in flight.
+  - `GrpcHealthService.enterTerminalState()` now completes every open `Watch` after sending
+    `NOT_SERVING`, and a `Watch` that arrives later is answered and completed. The stock manager
+    leaves them open; this is a second deliberate difference from it.
+- **The "service ready" log call moved out of the `try` that catches an initialization
+  failure.** A throw from it, after the move to `READY`, was logged as a failed initialization
+  with an exit that was then not made.
+- **`doc/running.md` asks for `terminationGracePeriodSeconds` above 30.** D11 made the stop
+  sequential, the server's drain (up to 30 s) and then the handler's, and the default grace
+  period ends where the second begins.
+
 ### Smaller points
 
 - The halt method of D5 is `haltProcess(int status)`, so that the test asserts the status.

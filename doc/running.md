@@ -90,7 +90,9 @@ Every service serves the standard gRPC health service, `grpc.health.v1.Health` (
 | the service's full name, e.g. `dp.service.query.DpQueryService` | the same |
 | `liveness` | `SERVING` from the moment the port is bound |
 
-All three report `NOT_SERVING` once the process has begun to shut down.
+All three report `NOT_SERVING` once the process has begun to shut down. A `Watch` is sent that
+status and then completed by the server, so a client that watches must expect the stream to end;
+a `Watch` is also ended, with `UNAVAILABLE`, when initialization fails and the process exits.
 
 `liveness` says only that the process is up and answering. It exists because a Kubernetes gRPC
 probe passes only on `SERVING`: a gRPC **liveness** probe that names no service would fail for the
@@ -138,6 +140,11 @@ livenessProbe:
 - The port is bound a few seconds after the container starts (about 6 s in the measurement on
   Kubernetes 1.31), and until then every probe fails to connect. The liveness probe above allows
   30 s; on a node where the JVM starts more slowly than that, add `initialDelaySeconds` to it.
+- **Set `terminationGracePeriodSeconds` above the default of 30**; 60 is a reasonable value. On
+  `SIGTERM` a service waits up to 30 s for its open calls to finish, and only then drains its
+  request handler and flushes its metrics. With the default, a pod that still has a call open at
+  30 s (a long streaming query, an ingestion stream the client has not closed) is killed before
+  that second step.
 - `grpc` probes are built into the kubelet from Kubernetes 1.24. Before that, use `tcpSocket` for
   liveness and an `exec` of `grpc_health_probe` for readiness.
 - A probe that still kills the migrating pod is stopped by the migration's takeover limit: after a

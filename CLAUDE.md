@@ -1767,10 +1767,17 @@ other call ends `UNAVAILABLE`. Operator documentation is `doc/running.md` (probe
   **`FAILED` is terminal**: `System.exit()` runs the shutdown hook, and `run()` chose the exit
   status from that field, so `stopServer()` must not overwrite it.
 - **The init thread's failure path depends on nothing that can fail.** The failure reaches
-  `main()` only through the server terminating. The move to `FAILED` and `server.shutdown()` are
-  in a `finally`, and the log call is under its own `catch (Throwable)` (formatting an arbitrary
-  exception can throw, the PR #318 case). The thread does nothing else there: no telemetry
-  shutdown, no `finiService_()`.
+  `main()` only through the server terminating. The move to `FAILED` and `server.shutdownNow()`
+  are in a `finally`, and the log call is under its own `catch (Throwable)` (formatting an
+  arbitrary exception can throw, the PR #318 case). The thread does nothing else there: no
+  telemetry shutdown, no `finiService_()`. **`shutdownNow()`, not `shutdown()`**: a graceful
+  shutdown waits for open calls, and with one health `Watch` connected the server never
+  terminated and `run()` never exited (measured, PR #333 review). The gate never opened, so only
+  health calls can be cancelled by it.
+- **The "service ready" log call is outside the `try` that catches an initialization failure.**
+  Inside it, a throw from that call, made after the move to `READY`, was reported as a failed
+  initialization and an exit that `failInitialization()` then did not make. `becomeReady()` ends
+  with the move to `READY` and logs nothing, so a throw from it always means not ready.
 - **A fatal error on the init thread halts with status 3**, through the overridable
   `haltProcess()`, as on a handler worker (`QueueHandlerBase.isFatal()`). It does not take the
   exit path: one process must not report the same condition with two statuses.
@@ -1816,6 +1823,14 @@ other call ends `UNAVAILABLE`. Operator documentation is `doc/running.md` (probe
 - **All three statuses are set before the server is built**, by `newHealthService()`, so that no
   readiness probe can pass between the bind and the first status. `stopServer()` calls
   `enterTerminalState()` first, which sets every name `NOT_SERVING`, `liveness` included.
+- **The terminal state completes every health `Watch`, and a later one is answered and completed
+  at once** (PR #333 review; the stock manager leaves them open). `Server.shutdown()` waits for
+  open calls and a `Watch` never ends by itself: measured with one watcher connected,
+  `stopServer()` took the whole 30 s termination timeout before the handler began to drain,
+  which is Kubernetes' default grace period. `testStopDoesNotWaitForAnOpenHealthWatch` and
+  `testFailedInitializationExitsWhileAHealthWatchIsOpen` pin this and the `shutdownNow()` above.
+  Any other long-lived call still holds the drain for up to 30 s, so `doc/running.md` asks for a
+  `terminationGracePeriodSeconds` above the default.
 - **`InitializationStatus` (`common/server`) is static on purpose.** The runner sets the phase
   (`STARTING`, `MIGRATING`, `WAITING`) and the result of the startup orphaned-operation check; the
   gate's description and the gauges read it. It describes the database, not a server, so the

@@ -29,7 +29,9 @@ import org.junit.Test;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -245,6 +247,32 @@ public class GrpcServerBaseStartupTest {
                 CallOptions.DEFAULT.withDeadlineAfter(30, TimeUnit.SECONDS), serviceName);
     }
 
+    /** Opens a health Watch of the server as a whole and returns once its first status arrived. */
+    private BlockingQueue<Object> openWatch() throws InterruptedException {
+        final BlockingQueue<Object> received = new LinkedBlockingQueue<>();
+        ClientCalls.asyncServerStreamingCall(
+                channel.newCall(GrpcHealthService.WATCH_METHOD, CallOptions.DEFAULT),
+                GrpcHealthService.SERVICE_NAME_ALL_SERVICES,
+                new StreamObserver<ServingStatus>() {
+                    @Override
+                    public void onNext(ServingStatus status) {
+                        received.add(status);
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        received.add(throwable);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                        received.add("completed");
+                    }
+                });
+        assertNotNull("the Watch never answered", received.poll(30, TimeUnit.SECONDS));
+        return received;
+    }
+
     private void callService() {
         DpQueryServiceGrpc.newBlockingStub(channel)
                 .withDeadlineAfter(30, TimeUnit.SECONDS)
@@ -410,6 +438,11 @@ public class GrpcServerBaseStartupTest {
 
     /** Starts through run() with real telemetry, fails initialization, and returns the ports used. */
     private void assertFailedInitializationExits(boolean result, Throwable failure) throws Exception {
+        assertFailedInitializationExits(result, failure, false);
+    }
+
+    private void assertFailedInitializationExits(
+            boolean result, Throwable failure, boolean withOpenWatch) throws Exception {
 
         final int metricsPort = freePort();
         server = new TestServer(new TestService(), metricsPort);
@@ -424,6 +457,12 @@ public class GrpcServerBaseStartupTest {
             fail("the metrics port should be bound while the server runs");
         } catch (IOException expected) {
             // bound, as it must be for the release below to mean anything
+        }
+
+        if (withOpenWatch) {
+            channel = Grpc.newChannelBuilder(
+                    "localhost:" + grpcPort, InsecureChannelCredentials.create()).build();
+            openWatch();
         }
 
         server.release.countDown();
@@ -469,6 +508,15 @@ public class GrpcServerBaseStartupTest {
     }
 
     @Test
+    public void testFailedInitializationExitsWhileAHealthWatchIsOpen() throws Exception {
+        // A Watch stays open until its client cancels, and a graceful server shutdown waits for
+        // open calls. With one connected the server never terminated, so run() never reached the
+        // exit: alive and NOT_SERVING for ever, with the client most likely to be watching a
+        // service that is starting (PR #333 review). The client here never cancels.
+        assertFailedInitializationExits(false, null, true);
+    }
+
+    @Test
     public void testFatalErrorFromInitializationHalts() throws Exception {
 
         installMetricReader();
@@ -485,8 +533,34 @@ public class GrpcServerBaseStartupTest {
     }
 
     // ------------------------------------------------------------------
-    // stopping during initialization
+    // stopping
     // ------------------------------------------------------------------
+
+    @Test
+    public void testStopDoesNotWaitForAnOpenHealthWatch() throws Exception {
+
+        installMetricReader();
+        startServer(freePort());
+        server.release.countDown();
+        server.awaitInitThread();
+        assertEquals(GrpcServerBase.Lifecycle.READY, server.getLifecycle());
+
+        final BlockingQueue<Object> watch = openWatch();
+
+        // Left open, the Watch held the server's shutdown for the whole 30 s termination
+        // timeout, which is also Kubernetes' default grace period: the handler drain that
+        // follows would not have run before the SIGKILL (PR #333 review).
+        final long startNanos = System.nanoTime();
+        server.stopServer();
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertTrue(
+                "stopServer() took " + elapsedMillis + " ms with a health Watch open",
+                elapsedMillis < 10_000);
+        assertEquals(1, server.finiCalls.get());
+        assertEquals(ServingStatus.NOT_SERVING, watch.poll(10, TimeUnit.SECONDS));
+        assertEquals("completed", watch.poll(10, TimeUnit.SECONDS));
+    }
 
     @Test
     public void testStopDuringInitializationLeavesTheHandlerToTheInitThread() throws Exception {

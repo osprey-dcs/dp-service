@@ -235,7 +235,55 @@ public class GrpcHealthServiceTest {
         health.setStatus("liveness", ServingStatus.SERVING);
         health.enterTerminalState();
         assertEquals(ServingStatus.NOT_SERVING, received.poll(10, TimeUnit.SECONDS));
-        assertNull("the stream stays open and sends nothing else", received.poll(200, TimeUnit.MILLISECONDS));
+        assertEquals(
+                "the terminal state must complete the stream: an open Watch holds the server's "
+                        + "shutdown until its client goes away",
+                "completed", received.poll(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testTerminalStateCompletesAWatchOfANameNeverSet() throws Exception {
+
+        final BlockingQueue<Object> received = watch("never-set");
+        assertEquals(ServingStatus.SERVICE_UNKNOWN, received.poll(10, TimeUnit.SECONDS));
+
+        // no status of its own changes, but it would hold the shutdown all the same
+        health.enterTerminalState();
+        assertEquals("completed", received.poll(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testWatchAfterTheTerminalStateIsAnsweredAndCompleted() throws Exception {
+
+        health.setStatus("", ServingStatus.SERVING);
+        health.enterTerminalState();
+
+        final BlockingQueue<Object> received = watch("");
+        assertEquals(ServingStatus.NOT_SERVING, received.poll(10, TimeUnit.SECONDS));
+        assertEquals("completed", received.poll(10, TimeUnit.SECONDS));
+    }
+
+    private BlockingQueue<Object> watch(String service) {
+        final BlockingQueue<Object> received = new LinkedBlockingQueue<>();
+        ClientCalls.asyncServerStreamingCall(
+                channel.newCall(GrpcHealthService.WATCH_METHOD, CallOptions.DEFAULT), service,
+                new StreamObserver<ServingStatus>() {
+                    @Override
+                    public void onNext(ServingStatus status) {
+                        received.add(status);
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        received.add(throwable);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                        received.add("completed");
+                    }
+                });
+        return received;
     }
 
     @Test

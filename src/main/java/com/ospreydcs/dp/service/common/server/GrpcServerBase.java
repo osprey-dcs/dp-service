@@ -319,14 +319,29 @@ public abstract class GrpcServerBase {
     private void initialize() {
 
         boolean initialized = false;
+        boolean ready = false;
         Throwable failure = null;
         try {
             initialized = initService_();
-            if (initialized && becomeReady()) {
-                return;
-            }
+            ready = initialized && becomeReady();
         } catch (Throwable throwable) {
             failure = throwable;
+        }
+
+        if (ready) {
+            // Outside the try above: the service is READY and serving, so a throw from this log
+            // call must not reach the failure path, which would report a failed initialization
+            // and an exit that failInitialization() then declines to make (PR #333 review).
+            try {
+                LOGGER.info(
+                        "service ready after {} s of initialization",
+                        String.format("%.1f", DpMetrics.nanosToSeconds(initElapsedNanos)));
+            } catch (Throwable throwable) {
+                if (QueueHandlerBase.isFatal(throwable)) {
+                    haltProcess(EXIT_STATUS_FATAL_ERROR);
+                }
+            }
+            return;
         }
 
         if (initialized && failure == null) {
@@ -366,10 +381,13 @@ public abstract class GrpcServerBase {
     /**
      * Opens the service, if the server is still initializing.
      *
+     * <p>The move to {@code READY} is the last thing this does, and it logs nothing: anything
+     * thrown from here means the server is not {@code READY}, which is what lets the caller
+     * treat a throw as a failed initialization.
+     *
      * @return false if the server is stopping, in which case nothing was opened
      */
     private boolean becomeReady() {
-        final long elapsedNanos;
         synchronized (lifecycleLock) {
             if (lifecycle != Lifecycle.INITIALIZING) {
                 return false;
@@ -380,13 +398,9 @@ public abstract class GrpcServerBase {
             healthService.setStatus(
                     GrpcHealthService.SERVICE_NAME_ALL_SERVICES, ServingStatus.SERVING);
             healthService.setStatus(healthServiceName, ServingStatus.SERVING);
-            elapsedNanos = System.nanoTime() - startNanos;
-            initElapsedNanos = elapsedNanos;
+            initElapsedNanos = System.nanoTime() - startNanos;
             lifecycle = Lifecycle.READY;
         }
-        LOGGER.info(
-                "service ready after {} s of initialization",
-                String.format("%.1f", DpMetrics.nanosToSeconds(elapsedNanos)));
         return true;
     }
 
@@ -395,6 +409,13 @@ public abstract class GrpcServerBase {
      * server is already stopping the JVM is on its way down: the state stays {@code STOPPING},
      * and nothing here may call {@code System.exit()}, which blocks for ever when called during
      * shutdown.
+     *
+     * <p><b>{@code shutdownNow()}, not {@code shutdown()}.</b> {@code shutdown()} waits for open
+     * calls, and a health {@code Watch} stays open until its client cancels: with one connected,
+     * the server never terminated and {@link #run()} never reached its exit (measured, PR #333
+     * review). A client watching for the service to become ready is the one most likely to be
+     * connected here. Nothing is lost by cancelling: the gate never opened, so the only calls
+     * that can be in flight are health calls.
      */
     private void failInitialization() {
         final Server toShutDown;
@@ -405,7 +426,7 @@ public abstract class GrpcServerBase {
             lifecycle = Lifecycle.FAILED;
             toShutDown = server;
         }
-        toShutDown.shutdown();
+        toShutDown.shutdownNow();
     }
 
     /**
@@ -428,7 +449,8 @@ public abstract class GrpcServerBase {
 
         // First, so that a draining process leaves the load balancer's endpoints while it still
         // has a handler to drain into. This sets every name NOT_SERVING, "liveness" included; a
-        // stopping process has no use for a liveness probe.
+        // stopping process has no use for a liveness probe. It also completes every health Watch,
+        // which would otherwise hold the shutdown below for its whole timeout.
         final GrpcHealthService health = healthService;
         if (health != null) {
             health.enterTerminalState();
