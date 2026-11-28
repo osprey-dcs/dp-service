@@ -148,6 +148,134 @@ The incident as reported is the first two rows. Without the grant the third row 
 today: the claim is cleared by hand. The grant is therefore a deliverable of this ticket's
 documentation and a question to SLAC, not an assumption. See D8, D9 and Dependencies.
 
+## Departures from the plan as merged, and what was measured
+
+Added in the implementation PR. The sections below are as merged in PR #332 except where a note
+marked **Implementation** says otherwise.
+
+### The stock health service cannot run on this classpath (changes D3, Task 1, finding 9)
+
+D3 named `io.grpc.protobuf.services.HealthStatusManager`, and the plan listed "the shaded jar
+serving the health service" as an open risk because it would be the first thing loaded from
+`grpc-services`. The risk was real, and it does not need the shaded jar to show it.
+
+`grpc-services` 1.65.1 carries protobuf 3.x generated code: `HealthCheckRequest.Builder` extends
+`GeneratedMessageV3.Builder`. dp-grpc pins protobuf-java 4.27.2, which has `GeneratedMessageV3`
+only as a stub with no `Builder`. Measured on the project's classpath:
+
+- `new HealthStatusManager()` succeeds;
+- `setStatus()` throws `NoClassDefFoundError: com/google/protobuf/GeneratedMessageV3$Builder`;
+- a `Check` sent as raw bytes to the stock service ends `UNKNOWN: Application error processing
+  RPC`, with the same cause;
+- test code that calls `HealthCheckRequest.newBuilder()` does not compile.
+
+**What was built instead:** `GrpcHealthService` (`common/grpc`), a hand-written
+`grpc.health.v1.Health` with `Check` and `Watch`. The two messages are one string field and one
+enum field, encoded directly, so it depends on no generated code. Everything D3 specifies is
+unchanged: the three names, their statuses, all three set before the server is built, and the
+terminal state on stop. Two consequences:
+
+- **Task 1 is dropped.** `grpc-services` is not declared in `pom.xml`, because nothing uses it.
+- **Finding 9's first half no longer applies**: a new `GrpcHealthService` has no status for `""`,
+  where the stock manager starts it at `SERVING`. `newHealthService()` still sets all three before
+  any server exists, and the test still checks its result.
+
+**Rejected:** adding `health.proto` to dp-grpc and generating it with the project's protoc. It
+would work, but it is a dp-grpc change and release for two messages, and its generated classes
+would share the package `io.grpc.health.v1` with the broken ones already on the classpath unless
+the Java package were changed. Also rejected: moving gRPC to a release whose `grpc-services` is
+generated for protobuf 4. `io.grpc.version` must equal dp-grpc's, so that is a dp-grpc upgrade
+too, and a larger one.
+
+### Measured: the shaded jar serves the health service (Task 8, second measurement)
+
+`QueryGrpcServer` started from `target/dp-service-1.16.0-shaded.jar` against a throwaway MongoDB
+8.0.6 whose marker held a migration claim, probed with two clients that share no code with the
+service: `grpcurl` (`fullstorydev/grpcurl`, with a `health.proto` written from the specification)
+and `grpc_health_probe` v0.4.37.
+
+| | Result |
+|---|---|
+| while waiting on the claim: `Check` of `""` and of `dp.service.query.DpQueryService` | `NOT_SERVING`, from both clients |
+| `Check` of `liveness` | `SERVING`, from both clients |
+| `Check` of a name never set | `NOT_FOUND` |
+| `queryData` while waiting | `UNAVAILABLE`, "service is initializing: waiting for a schema migration running in another process" |
+| gauges while waiting | `dp_service_ready` 0, `dp_service_init_elapsed_seconds` climbing, `dp_schema_migration_takeover_enabled` 1 |
+| after the claim was released | the service claimed and applied v5, logged "service ready after 136.9 s", `Check` of `""` is `SERVING`, `queryData` reaches the service, `dp_service_ready` 1 |
+| `SIGTERM` when ready | clean stop |
+| `SIGTERM` while waiting on the claim | clean stop, no exception in the log (finding 4) |
+| started against a claim marked `migrationFailed` | exit status 1, both ports released |
+
+Health checks are labelled `grpc_method="other"` in gRPC's own metrics; `doc/metrics.md` says so.
+
+### Measured: a kubelet running the probes (Task 8, first measurement)
+
+Run on a single-node kind cluster (kind 0.24.0, Kubernetes 1.31.0, containerd 1.7.18), with the
+query service started from the shaded jar of this branch in an `eclipse-temurin:21-jre` image, and
+a MongoDB 8.0.6 pod holding a migration claim at version 4 whose `heartbeatSeq` a sidecar
+incremented every 5 s, so that the services waited without reaching the claim wait's deadline.
+Three pods, each with the documented readiness probe (`grpc`, no service, 5 s period, threshold
+1) and one liveness form (10 s period, threshold 3), held in initialization for 262 s:
+
+| liveness probe | restarts in 262 s | Ready while held | after the claim was released |
+|---|---|---|---|
+| `tcpSocket` on the gRPC port | 0 | no | Ready 2 s later, 0 restarts |
+| `grpc`, `service: liveness` | 0 | no | Ready 2 s later, 0 restarts |
+| `grpc`, no service | 5, then `CrashLoopBackOff` | no | Ready only on its next restart |
+
+- The readiness probe's failures read `service unhealthy (responded with "NOT_SERVING")`, and
+  produced no restart.
+- The pod with no service name was killed about every 30 s (`Liveness probe failed: service
+  unhealthy (responded with "NOT_SERVING")`, then `Container query failed liveness probe, will be
+  restarted`). That is finding 1, and the incident, reproduced.
+- The first readiness probes of every pod failed with `failed to connect`: the JVM bound the port
+  about 6 s after the container started (three JVMs starting together on a laptop). The liveness
+  forms have 30 s before they act, so no `startupProbe` was needed here; a node on which the JVM
+  takes longer than that to reach the bind needs `initialDelaySeconds` on the liveness probe.
+- **A terminating pod (D3).** A fourth pod had a `grpc` liveness probe with no service name (5 s
+  period, threshold 3), so the probe failed for as long as the claim was held, and a 75 s
+  `preStop` sleep, so the container stayed up and `NOT_SERVING` after the delete. It was deleted
+  10 s after it started, with one liveness failure recorded. In the following 60 s, twelve probe
+  periods, the kubelet recorded no further liveness failure and did not restart the container;
+  the same probe had killed the undeleted pod above within 30 s. The kubelet does not act on a
+  liveness probe for a terminating pod, so `enterTerminalState()` turning `liveness` to
+  `NOT_SERVING` for the length of the drain costs nothing, and D3 stands as written.
+- Deleting a Ready pod with the `liveness` probe took 1.3 s and recorded no probe failure.
+
+D3 and D9 are unchanged by the measurement, and so is the probe configuration in
+`doc/running.md`.
+
+### Found in the review of PR #333 (changes D3 and D5)
+
+- **A health `Watch` held the server's shutdown.** `Server.shutdown()` waits for open calls and
+  a `Watch` stays open until its client cancels. Measured with one watcher of `""` connected:
+  after a failed initialization `exitProcess` was not called within 20 s, and was called only
+  when the client disconnected (D5's exit depends on the server terminating); and `stopServer()`
+  on a ready server took 30,005 ms, the whole termination timeout, before the handler drain.
+  - `failInitialization()` now calls `shutdownNow()`. The gate never opened, so only health
+    calls can be in flight.
+  - `GrpcHealthService.enterTerminalState()` now completes every open `Watch` after sending
+    `NOT_SERVING`, and a `Watch` that arrives later is answered and completed. The stock manager
+    leaves them open; this is a second deliberate difference from it.
+- **The "service ready" log call moved out of the `try` that catches an initialization
+  failure.** A throw from it, after the move to `READY`, was logged as a failed initialization
+  with an exit that was then not made.
+- **`doc/running.md` asks for `terminationGracePeriodSeconds` above 30.** D11 made the stop
+  sequential, the server's drain (up to 30 s) and then the handler's, and the default grace
+  period ends where the second begins.
+
+### Smaller points
+
+- The halt method of D5 is `haltProcess(int status)`, so that the test asserts the status.
+- `InitializationStatus` is set to `WAITING` when the loop first reads a held claim, and that
+  moment is logged at `info` with the holder, since it is when the service's long `NOT_SERVING`
+  begins.
+- The reworded timeout (Task 6) begins "gave up waiting for the schema migration held by ...: it
+  has shown no sign of life for 300s".
+- The "registers no shutdown hook" test (Task 8) runs a child JVM: a hook cannot be listed from
+  inside the JVM that holds it, so the test watches for what one would do at exit.
+- Each new test was run against its fix reverted, seventeen mutations in all; every one failed.
+
 ## Design decisions
 
 ### D1. `start()` binds first and initializes on a thread
@@ -214,6 +342,10 @@ description goes to every client. It is in the log.
 The state comes from `InitializationStatus` (D7).
 
 ### D3. Health: the standard names, and one that is always `SERVING`
+
+**Implementation:** the service is the hand-written `GrpcHealthService`, not the class named
+below, and `grpc-services` is not declared; see Departures from the plan as merged. The names,
+statuses and ordering are as written here.
 
 `io.grpc.protobuf.services.HealthStatusManager`, one per server. `grpc-services` is declared in
 `pom.xml` at `${io.grpc.version}`, as `grpc-opentelemetry` is, so the health service does not
@@ -507,6 +639,8 @@ fixes the first point and leaves the service without a drain.
 ## Implementation tasks
 
 ### Task 1. `pom.xml`
+
+**Implementation:** dropped; see Departures from the plan as merged.
 
 - Declare `io.grpc:grpc-services` at `${io.grpc.version}`, with the comment `grpc-opentelemetry`
   carries.
