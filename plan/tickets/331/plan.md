@@ -143,9 +143,17 @@ that an export in progress runs to completion. Neither holds:
 - **The drain is bounded.** `fini()` waits `TIMEOUT_SECONDS` (10 s, `:18`) in `awaitTermination`,
   then calls `shutdownNow()`, which interrupts the jobs still running, and waits 10 s more
   (`:318-326`). A minutes-long annotation export is interrupted after 10 s, not finished.
+- **On SIGTERM the inflow is still open during the drain** (found in the second review round).
+  `stopServer()` calls `shutdown().awaitTermination(TIMEOUT_TERMINATION_SECS)` and nothing after it
+  (`GrpcServerBase.java:461`). An `ingestDataStream` never ends by itself, so after the 30 s wait
+  it is still open, and its producer is still enqueuing while `finiService_()` drains. Emptying
+  the queue alone (Task 5a) would then never find it empty: the workers would persist until
+  `fini()` interrupts them, and the request queued or running at that moment would still be lost.
 
 The default worker count is 7 per handler (`application.yml`). Task 5a makes the workers empty the
-queue before exiting; the bound stays, and an interrupted export is accepted (D2).
+queue before exiting, and `stopServer()` cancels the calls still open after its wait so that the
+queue the workers empty stops filling (Task 5). The bound stays, and an interrupted export is
+accepted (D2).
 
 ### 8. The bucket id is deterministic, so a resent request can collide
 
@@ -235,6 +243,16 @@ down would send the drain's measurements into a closed provider. So `leaveServic
 closes the gauges and telemetry. It does not call `finiService_()` itself. When the hook is the one
 `exitProcess(4)` started, the latch is already down and the wait is immediate.
 
+**A leave cut short by a SIGTERM exits with the SIGTERM's status, 143, not 4.** Measured on JDK 21
+(second review round): the signal handler holds the JVM's shutdown lock while the hooks run, so
+`run()`'s `System.exit(4)`, called once the latch is down, blocks, and the JVM halts with 128+15
+when the hook returns. That is accepted. The latch still does its job (the drain completes, and
+telemetry shuts down after it), and the process was asked to stop, which is what 143 reports.
+Calling `closeGauges()` and `DpTelemetry.shutdown()` on both threads is safe: both are
+synchronized and idempotent. *Rejected:* `Runtime.halt(4)` after the drain, to force the status.
+It would skip the hook's telemetry shutdown on the path where no SIGTERM arrived, and one status
+per cause is not worth a second exit mechanism.
+
 **A distinct exit status (4).** Status 1 means "initialization failed" and 3 means "fatal error";
 an operator reading a restart count should be able to tell "the schema moved under me" from both.
 `exitProcess()` is the existing overridable seam.
@@ -251,15 +269,18 @@ the poll window already admits.
 ### D3. The migrator waits a quiet period after an ordinary claim
 
 After `claimForMigration()` succeeds, and before the first `apply()`, the migrator waits
-`CLAIM_QUIET_PERIOD_MILLIS` (30 s) with its heartbeat running and `InitializationStatus` in
-`MIGRATING`. That is six watch intervals: every running process of a build carrying this ticket has
-seen the claim, cancelled its calls, and — the drain being bounded at about 20 s — finished
-draining before the first migration write, provided it saw the claim on its first or second read.
+`CLAIM_QUIET_PERIOD_MILLIS` (60 s) with its heartbeat running and `InitializationStatus` in
+`MIGRATING`. That is twelve watch intervals. The budget for a watcher that sees the claim on its
+second read is about 10 s to see it (two intervals, plus up to 2 s of `maxTimeMS` on the read),
+then the cancellation, then a drain bounded at about 20 s by `fini()`'s two waits, plus the last
+idle poll: a little over 30 s. An earlier version of this plan set the period to exactly 30 s,
+which left no margin for any of the terms after the drain (second review round). Sixty seconds
+covers a watcher that needs several reads, for instance across a brief Mongo blip, and still costs
+nothing against a migration that takes hours.
 
 It applies only to an ordinary claim. A takeover follows at least `staleAfter` (60 s) without a
-heartbeat, by which time every watcher has long since left. A fresh stamp migrates nothing. Thirty
-seconds against a migration that takes hours costs nothing that matters. The period is a constant
-because it is coupled to D1's.
+heartbeat, by which time every watcher has long since left. A fresh stamp migrates nothing. The
+period is a constant because it is coupled to D1's.
 
 **This narrows the window rather than closing it, which is why stopping every service stays the
 rule.** Writes can still land during a migration from:
@@ -295,11 +316,25 @@ build does not know.
 early return narrowed, a claim at the target would fall through to it and throw "requires
 migration to 5" against a database already at 5, and exit instead of waiting. So the order becomes:
 newer version → refuse; `applyingVersion` above the target and unclaimed → refuse (D5); at the
-target with a claim → `migrateOrWait()` in **wait-only** mode whether or not migrations are
-enabled; below the target → the existing `!applyMigrations` refusal, then `migrateOrWait()`.
-Wait-only mode never claims and never takes over: it returns when the claim clears at the target
-and throws on everything that already throws. Waiting is not applying, so a deployment that
-migrates out of band gets the same protection.
+target with a claim → `migrateOrWait()`, in **wait-only** mode if migrations are disabled and in
+the ordinary mode if they are enabled; below the target → the existing `!applyMigrations`
+refusal, then `migrateOrWait()`. Wait-only mode never claims and never takes over: it returns when
+the claim clears at the target and throws on everything that already throws. Waiting is not
+applying, so a deployment that migrates out of band gets the same protection.
+
+**With migrations enabled, a claim at the target must stay takeable** (second review round). An
+earlier version of this plan used wait-only mode here whatever the setting. Consider a holder of
+this build that records its last migration and dies before releasing, the case #292's "apply
+nothing and release" branch exists for. Every process of the build then starts at
+`version == target` and sees the claim. Under wait-only mode, each would wait, exit 1 at the
+deadline, restart, and wait again, and none would ever take the claim over. Today that claim is
+harmless because `establishSchema()` returns "current" before looking at it
+(`SchemaMigrationRunner.java:282`), so the narrowed check would have turned it into an outage
+lasting until the manual clear. In the ordinary mode D5's filter decides: a claim with
+`claimTargetVersion <= target` is taken over once stale, and the takeover returns `fromVersion ==
+targetVersion`, applies nothing and releases. A newer build's claim is refused by the same filter.
+With migrations disabled the same case waits for the manual clear, which is what disabling them
+asks for, and the runbook says so.
 
 A claim from a newer build that no process takes over ends this waiter at the sign-of-life deadline
 (five minutes after the last heartbeat). It then exits 1, restarts, and waits again, `NOT_SERVING`
@@ -409,6 +444,23 @@ drives the watch through an injectable source (Task 7).
 The watch is stopped first in `stopServer()`, before `finiService_()` closes the client whose
 database it reads. In `leaveService()` it has already stopped itself (D2).
 
+**The watch's start and stop are ordered by the lifecycle lock** (second review round). Started
+outside the lock, a `stopServer()` that ran between `becomeReady()` and the start would find no
+watch to stop, and the watch would then read through a client `finiService_()` is closing. A
+leave result from it would do nothing (`leaveService()` acts only from `READY`), but the reads
+would log spurious failures. So the init thread starts the watch and publishes it to a field under
+the lifecycle lock, only if the state is still `READY`; `stopServer()` takes the field and nulls
+it under the same lock, in the block where it moves to `STOPPING`, and stops it after releasing
+the lock.
+
+**`stop()` never interrupts, and waits briefly for a read in progress.** It is reachable from the
+hook thread while the watch thread is inside `leaveService()` (a SIGTERM arriving just after a
+leave result), so it uses the executor's `shutdown()`, not `shutdownNow()`, and does nothing once
+the watcher has marked itself stopped. It then waits up to `SCHEMA_WATCH_STOP_WAIT_MILLIS`
+(3 s: the read's `maxTimeMS` plus a margin) for a tick in progress to finish, so that
+`finiService_()` does not close the client under it. A read hung on a dead connection outlasts
+the wait, and the stop goes on regardless; the thread is a daemon.
+
 ### D8. A new migration must say what a write from the previous build does during it
 
 D3 leaves a window, so a write from the previous build can land while a migration runs: from a
@@ -447,7 +499,9 @@ Because the class is static, a terminal phase would leak between tests in one JV
   `catch (Throwable)`; a fatal one (`QueueHandlerBase.isFatal`) halts with status 3, as everywhere
   else. On the first leave result the tick marks the watcher stopped, so no further tick runs, and
   calls the `Consumer<String>` on its own thread. `stop()` is for callers on other threads
-  (`stopServer()`), and is a no-op when called from the watch thread. It tracks the last
+  (`stopServer()`): a no-op when called from the watch thread or once the watcher has stopped
+  itself, otherwise the executor's `shutdown()` (never `shutdownNow()`) followed by a wait of up
+  to `SCHEMA_WATCH_STOP_WAIT_MILLIS` for a tick in progress (D7). It tracks the last
   successful read for the gauge, and logs failures per D6.
 - A test seam taking the interval and a `Supplier<MarkerState>` in place of the database.
 
@@ -464,9 +518,9 @@ Because the class is static, a terminal phase would leak between tests in one JV
 - Runner:
   - `establishSchema()` in D4's order: newer version → refuse; unclaimed `applyingVersion > target`
     → refuse; at the target and `!migrating` and no `applyingVersion` → current; at the target with
-    a claim → `migrateOrWait(waitOnly = true)`; below the target → `!applyMigrations` refusal, then
-    `migrateOrWait(false)`. A claimed `applyingVersion > target` goes to the wait like any foreign
-    claim, and ends in the refusal once the version passes the target.
+    a claim → `migrateOrWait(waitOnly = !applyMigrations)`; below the target → `!applyMigrations`
+    refusal, then `migrateOrWait(false)`. A claimed `applyingVersion > target` goes to the wait
+    like any foreign claim, and ends in the refusal once the version passes the target.
   - `migrateOrWait()`: the completion test also requires no `applyingVersion`; an unclaimed marker
     with `applyingVersion > target` throws D5's refusal; wait-only mode skips both the claim and the
     takeover; the takeover is skipped when D5's filter would refuse it, logged once per token.
@@ -476,7 +530,7 @@ Because the class is static, a terminal phase would leak between tests in one JV
   - **The quiet period is a constructor parameter, and both test-seam constructors default it to 0.**
     Only the production constructor uses `CLAIM_QUIET_PERIOD_MILLIS`. Eight test sites construct the
     runner, among them `SchemaMigrationRunnerTest`'s end-to-end runs from a legacy database and the
-    `V*` migration tests, and each claim there would otherwise cost 30 s. The quiet-period test
+    `V*` migration tests, and each claim there would otherwise cost 60 s. The quiet-period test
     passes a short positive value explicitly.
   - At the end of a successful `run()`, call `SchemaWatch.register(database)`.
 - Update the class Javadoc and `migrateWithClaim()`'s on the "apply nothing and release" branch.
@@ -490,7 +544,14 @@ Because the class is static, a terminal phase would leak between tests in one JV
   block, beside the "service ready" log and under its own `catch (Throwable)` — **not** in
   `becomeReady()`, which runs inside the `try` that treats a throw as a failed initialization. A
   watch that fails to start is logged and the server serves unwatched, which is the behavior before
-  this ticket.
+  this ticket. The start and the publication of the watch field happen under the lifecycle lock,
+  only while the state is `READY` (D7).
+- `stopServer()`: when `awaitTermination(TIMEOUT_TERMINATION_SECS)` returns false, call
+  `shutdownNow()` and wait a short bounded time more (`TIMEOUT_CANCEL_SECS`, 5 s), so that calls
+  still open — an ingestion stream never ends by itself — are cancelled before `finiService_()`
+  drains (finding 7). Without it Task 5a's drain never finds the queue empty while a producer
+  streams. Log the cancellation at `warn` with the count of open calls if available, otherwise
+  without it.
 - `leaveService(reason)`: D2's steps 1–4, creating the `drainComplete` latch under the lifecycle
   lock with the transition, with the log call at `error` under its own `catch (Throwable)` and the
   shutdown in a `finally`, the same shape as `failInitialization()`.
@@ -500,7 +561,8 @@ Because the class is static, a terminal phase would leak between tests in one JV
 - `stopServer()` in `SCHEMA_CHANGED`: leaves the state alone, does not call `finiService_()`, and
   waits on `drainComplete` (bounded by `TIMEOUT_TERMINATION_SECS`) before closing the gauges and
   telemetry (D2).
-- Stop the watch first in `stopServer()`.
+- Stop the watch first in `stopServer()`: take and null the field under the lifecycle lock, call
+  `stop()` after releasing it (D7).
 - An overridable `schemaWatchSource()` seam for the test (D7).
 
 ### Task 5a. `QueueHandlerBase`: the workers empty the queue before they exit
@@ -514,8 +576,12 @@ is still polling. The teardown bound is unchanged: an idle worker's poll returns
 holds. `fini()`'s two 10 s waits stay the outer bound. No second `requestQueue.put` site and no
 sentinel job, per CLAUDE.md.
 
-This changes the SIGTERM path too, for the better; it goes in the release note as the fix to a
-pre-existing loss of one acknowledged ingestion request per handler on shutdown.
+The drain empties the queue only once nothing is filling it. On the leave path `leaveService()`'s
+`shutdownNow()` has already cancelled every call; on the SIGTERM path that is Task 5's
+`shutdownNow()` after the termination wait. Together they fix the pre-existing loss of one
+acknowledged ingestion request per handler on shutdown, and the release note says so, with the
+residual: a request whose job is still running when `fini()` interrupts at 10 s can still be
+lost, as can one in flight on a gRPC thread when its call is cancelled.
 
 ### Task 6. `DpMetrics`
 
@@ -537,6 +603,11 @@ practice).
     at that version, and refuses when the version advances (finding 2);
   - the same with `runSchemaMigrationsOnStartup` false: it waits, rather than throwing "requires
     migration" (D4);
+  - **the dead same-build holder at the target (D4, second review round):** a stale claim at
+    `version == target` with `claimTargetVersion == target` and no `applyingVersion` is taken over
+    and released by a starting process with migrations enabled, which then serves; with migrations
+    disabled the same marker is waited on and never taken over. Run the first case against the
+    plan's earlier wait-only-always rule and see it fail;
   - **finding 5's regression:** an older waiter does not take over a stale claim whose
     `claimTargetVersion` is above its target, and does not release it. Also the absent-field case
     at `version == target`, and a version that reaches the target between the read and the
@@ -555,12 +626,18 @@ practice).
   - an open health `Watch` does not hold the exit (the #293 PR #333 case, again);
   - the shutdown hook run by the exit does not overwrite `SCHEMA_CHANGED` or drain twice;
   - a `stopServer()` called while `run()` is inside a slow `finiService_()` waits for it to finish
-    before shutting telemetry down;
+    before shutting telemetry down (the exit status in that case is the hook's, not 4; the test
+    overrides `exitProcess()`, so it asserts the order, and Task 9.4 measures the status);
   - a leave result after `stopServer()` has begun does nothing;
+  - a `stopServer()` that wins the race with the watch start leaves no watch running (D7), and a
+    `stop()` called while the watch thread is inside `leaveService()` does not interrupt it;
+  - `stopServer()` cancels a server-streaming call still open after its termination wait, before
+    `finiService_()` runs (a shortened wait through the test seam);
   - a server with no registered database starts no watch.
 - **`QueueHandlerBaseLifecycleTest`** (Task 5a): a job queued when `fini()` is called is run; a
   thread blocked in `enqueueJob` when `fini()` is called returns and its job is run; idle teardown
-  is still bounded by the poll timeout.
+  is still bounded by the poll timeout; a producer that keeps enqueuing during `fini()` holds the
+  drain only until `fini()`'s first wait, then is interrupted (the bound is unchanged).
 - **`SchemaMigrationRunnerTest`**: the registration happens on every successful path (fresh stamp,
   current, migrated, waited) and on no failing one.
 
@@ -578,18 +655,27 @@ practice).
   - `claimTargetVersion` in the manual clear; `applyingVersion` not cleared by it, why, and the
     one case for removing it by hand (the database was restored to a backup at the recorded
     version), with every service stopped first.
+  - With `runSchemaMigrationsOnStartup` disabled, a claim left at the current version by a holder
+    that died is waited on, not taken over, and needs the manual clear (D4).
   - The manual clear itself gains a first step: stop every service before clearing, since a
     waiting older build serves the moment the claim reads clear.
 - `doc/running.md`: exit statuses 1, 3 and 4, and what a supervisor should make of a restart loop
-  on 1 after a 4.
+  on 1 after a 4; that a leave interrupted by a stop exits with the stop's status (143 on
+  SIGTERM), not 4 (D2); and that a stop now cancels calls still open after its 30 s wait.
 - `doc/metrics.md`: the new gauge, an alert on it, and the hung-connection case it exists for.
 - `doc/release-notes/NEXT.md`: a section for #331, repeating the stop-everything rule. If it ships
   beside #292, it is also the fix to #292's takeover (finding 5), stated as such rather than as a
-  change in behavior. Task 5a's fix to the shutdown drain, as a fix.
+  change in behavior. Task 5a's and Task 5's fix to the shutdown drain, as a fix, with its
+  residual (Task 5a), and the cancellation of calls still open after the termination wait as a
+  change in shutdown behavior.
 - `CLAUDE.md`: a section of invariants (the watch's triggers and immediate first read, exit not
   gate, the drain latch, the constants coupled across builds, the ITs never start a watch, the
   claim's target and the takeover filter, `applyingVersion`'s lifetime and that nothing but
-  `recordApplied` clears it, the workers empty the queue before exiting), and D8's rule beside
+  `recordApplied` clears it, wait-only mode only when migrations are disabled and why, the
+  watch's start and stop under the lifecycle lock and a `stop()` that never interrupts, the
+  workers empty the queue before exiting and `stopServer()` cancels what is still open so that
+  they can, and that `System.exit` during a SIGTERM's hooks blocks and the SIGTERM's status
+  wins), and D8's rule beside
   "Every migration must be idempotent". Correct #293's statement that the gate "opens once".
 
 ### Task 9. Measure before merge
@@ -607,8 +693,13 @@ with the shaded jar and a throwaway `mongo:8.0`:
    persisted (finding 8: a duplicate-key error is expected).
 3. The same with a long `querySamplesStream` and with an export in progress, recording the drain
    time and what the export's caller receives when the export is interrupted.
-4. A SIGTERM sent during the drain of (3): the drain completes, and the exit status is 4.
-5. A newer-target claim left stale, with an older build waiting: it must not take over (finding
+4. A SIGTERM sent during the drain of (3): the drain completes, telemetry shuts down after it,
+   and the exit status is 143, not 4 (D2; measured on JDK 21 with a minimal program in the second
+   review round, to be confirmed on the service).
+5. A SIGTERM to a service with an open `ingestDataStream` whose producer keeps sending: the
+   stream is cancelled after the 30 s termination wait, the queued request is persisted, and
+   the drain finishes within `fini()`'s bound (Task 5).
+6. A newer-target claim left stale, with an older build waiting: it must not take over (finding
    5), checked on the real marker rather than only in the unit test. Then the manual clear with
    `applyingVersion` left above the older build's target: the older build refuses.
 
@@ -644,6 +735,8 @@ departure.
   not protected on that upgrade; the release note must say so, and say that stopping every service
   is required for it.
 - No dp-grpc change. No schema migration; `SCHEMA_VERSION` stays 5. No new configuration keys: the
-  interval, read time limit and quiet period are constants (D1, D3).
-- Task 4 and Task 5 depend on Task 3. Task 1, Task 2, Task 5a and Task 6 are independent. Task 9
+  interval, read time limit, stop wait and quiet period are constants (D1, D3, D7), as is the
+  cancel wait after `stopServer()`'s termination wait (Task 5).
+- Task 4 and Task 5 depend on Task 3. Task 1, Task 2, Task 5a and Task 6 are independent, though
+  Task 5a fixes the SIGTERM drain only together with Task 5's cancellation of open calls. Task 9
   must be done before merge and can change D2.
