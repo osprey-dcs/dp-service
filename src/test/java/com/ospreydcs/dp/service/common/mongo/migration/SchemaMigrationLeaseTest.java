@@ -43,6 +43,9 @@ import static org.junit.Assert.fail;
  */
 public class SchemaMigrationLeaseTest {
 
+    // the target recorded by a claim the test writes by hand (#331): at or below every runner target here, so a runner may take it over
+    private static final int CLAIM_TARGET = 1;
+
     private static final String SCRATCH_COLLECTION = "schemaMigrationLeaseTestScratch";
 
     private static final long POLL_MILLIS = 50L;
@@ -68,6 +71,29 @@ public class SchemaMigrationLeaseTest {
 
     /** A runner with test timings; the deadline is long unless a test is about the deadline. */
     private static class LeaseRunner extends SchemaMigrationRunner {
+
+        // runSchemaMigrationsOnStartup, which the configuration fixes once per JVM
+        volatile boolean applyMigrations = true;
+
+        LeaseRunner(
+                MongoDatabase database, MongoDatabase adminDatabase, List<Migration> migrations,
+                int targetVersion, long claimWaitTimeoutMillis, long staleAfterMillis,
+                long orphanCheckIntervalMillis, long claimQuietPeriodMillis) {
+            super(database, adminDatabase, migrations, targetVersion, claimWaitTimeoutMillis,
+                    POLL_MILLIS,
+                    new LeaseTimings(staleAfterMillis / 8, staleAfterMillis, orphanCheckIntervalMillis),
+                    claimQuietPeriodMillis);
+        }
+
+        LeaseRunner withMigrationsDisabled() {
+            applyMigrations = false;
+            return this;
+        }
+
+        @Override
+        protected boolean applyMigrationsOnStartup() {
+            return applyMigrations;
+        }
 
         LeaseRunner(
                 MongoDatabase database, MongoDatabase adminDatabase, List<Migration> migrations,
@@ -152,6 +178,8 @@ public class SchemaMigrationLeaseTest {
         markerCollection = SchemaVersionMarker.collection(database);
         executor = Executors.newCachedThreadPool();
         InitializationStatus.resetForTest();
+        // the test client's own init() ran the runner and registered its database
+        SchemaWatch.clear();
         clearAll();
         // existing data and no marker: a database to be migrated from version 0
         database.getCollection(MongoClientBase.COLLECTION_NAME_ANNOTATIONS)
@@ -161,6 +189,7 @@ public class SchemaMigrationLeaseTest {
 
     @After
     public void tearDown() throws InterruptedException {
+        SchemaWatch.clear();
         executor.shutdownNow();
         executor.awaitTermination(10, TimeUnit.SECONDS);
         clearAll();
@@ -178,7 +207,7 @@ public class SchemaMigrationLeaseTest {
 
     /** A claim whose holder has gone away: written, and never heartbeaten. */
     private Claim abandonedClaim(String host) throws DpException {
-        final Claim claim = SchemaVersionMarker.claimForMigration(database, 0, host);
+        final Claim claim = SchemaVersionMarker.claimForMigration(database, 0, CLAIM_TARGET, host);
         assertNotNull(claim);
         return claim;
     }
@@ -330,10 +359,13 @@ public class SchemaMigrationLeaseTest {
     }
 
     @Test
-    public void testTakeoverAboveTheTargetVersionReleasesAndRefusesToStart() throws Exception {
+    public void testTakeoverAboveTheTargetVersionRefusesAndLeavesTheClaimHeld() throws Exception {
 
-        // A newer build's migrator stopped partway and this older binary took its claim over.
-        abandonedClaim("newer-build-host");
+        // Unreachable through the filter (#331, D5): it admits no claim whose version can exceed
+        // this build's target. Only a marker edited between the read and the write gets here, and
+        // the claim is then left held, not released: releasing it would hand back what may be a
+        // newer build's claim as though this process had any business with it (finding 5).
+        abandonedClaim("edited-marker-host");
         final AtomicBoolean advanced = new AtomicBoolean();
         final MongoDatabase intercepted = LeaseTestSupport.interceptingMarkerWrites(
                 database, (filter, update) -> {
@@ -353,9 +385,14 @@ public class SchemaMigrationLeaseTest {
         assertEquals(0, migration.applyCount.get());
         final MarkerState state = SchemaVersionMarker.read(database);
         assertEquals(7, state.version());
-        assertFalse(
-                "released, so a process of the newer build can claim the migration afresh",
-                state.migrating());
+        assertTrue("the claim must be left held, not released", state.migrating());
+        assertEquals(
+                "held by the token of the takeover that reached it, unchanged since",
+                1, state.takeoverCount());
+        assertNotNull(state.claimToken());
+        final String token = state.claimToken();
+        assertHeartbeatHasStopped();
+        assertEquals(token, SchemaVersionMarker.read(database).claimToken());
     }
 
     // ------------------------------------------------------------------
@@ -797,7 +834,7 @@ public class SchemaMigrationLeaseTest {
         final TestMigration first = new TestMigration(1, () -> {
             final MarkerState state = SchemaVersionMarker.read(database);
             assertNotNull(SchemaVersionMarker.takeOverClaim(
-                    database, state.claimToken(), state.heartbeatSeq(), "new-holder",
+                    database, state.claimToken(), state.heartbeatSeq(), 2, "new-holder",
                     SchemaMigrationRunner.MAX_TAKEOVERS_PER_VERSION));
             return null;
         });
@@ -821,6 +858,416 @@ public class SchemaMigrationLeaseTest {
         assertEquals("the displaced holder's version must not be recorded", 0, state.version());
         assertFalse(
                 "a flag here would block the process that took over", state.migrationFailed());
+    }
+
+    // ------------------------------------------------------------------
+    // a claim at this build's own version, and a newer build's claim (#331)
+    // ------------------------------------------------------------------
+
+    /** A live claim of a newer build at version 1, heartbeating; the caller stops it. */
+    private ClaimHeartbeat liveNewerBuildClaimAtVersionOne(Claim[] claimOut) throws DpException {
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1));
+        final Claim live = SchemaVersionMarker.claimForMigration(database, 1, 2, "newer-build-host");
+        assertNotNull(live);
+        claimOut[0] = live;
+        final ClaimHeartbeat heartbeat = new ClaimHeartbeat(database, live, LIVE_HEARTBEAT_MILLIS);
+        heartbeat.start();
+        return heartbeat;
+    }
+
+    private LeaseRunner liveHolderWaiter(TestMigration migration) {
+        return new LeaseRunner(
+                database, adminDatabase, List.of(migration), 1,
+                LONG_WAIT_MILLIS, LIVE_STALE_AFTER_MILLIS, 200L);
+    }
+
+    @Test
+    public void testClaimAtTheTargetIsWaitedOnAndServedWhenReleasedAtThatVersion() throws Exception {
+
+        // Finding 2: the marker reads version == target and migrating. Before #331 a process of
+        // that target returned "current" before looking at the claim, and served beside a newer
+        // build's migration.
+        final Claim[] live = new Claim[1];
+        final ClaimHeartbeat holderHeartbeat = liveNewerBuildClaimAtVersionOne(live);
+        try {
+            final TestMigration migration = new TestMigration(1);
+            final Future<Void> waiter = runInBackground(liveHolderWaiter(migration));
+
+            Thread.sleep(LIVE_STALE_AFTER_MILLIS / 3);
+            assertFalse("a claim at this build's version must be waited on", waiter.isDone());
+            assertEquals(InitializationStatus.Phase.WAITING, InitializationStatus.current().phase());
+            assertNull("nothing is watched before the schema is settled", SchemaWatch.verifiedDatabase());
+
+            holderHeartbeat.stop();
+            SchemaVersionMarker.releaseClaim(database, live[0]);
+
+            waiter.get(30, TimeUnit.SECONDS);
+            assertEquals(0, migration.applyCount.get());
+            assertTrue(
+                    "the waited path registers the database for the schema watch",
+                    SchemaWatch.verifiedDatabase() == database);
+        } finally {
+            holderHeartbeat.stop();
+        }
+    }
+
+    @Test
+    public void testClaimAtTheTargetRefusesWhenTheVersionAdvances() throws Exception {
+
+        final Claim[] live = new Claim[1];
+        final ClaimHeartbeat holderHeartbeat = liveNewerBuildClaimAtVersionOne(live);
+        try {
+            final TestMigration migration = new TestMigration(1);
+            final Future<Void> waiter = runInBackground(liveHolderWaiter(migration));
+            Thread.sleep(LIVE_STALE_AFTER_MILLIS / 3);
+            assertFalse(waiter.isDone());
+
+            SchemaVersionMarker.recordApplied(database, live[0], 2, "applied by the newer build");
+
+            try {
+                waiter.get(30, TimeUnit.SECONDS);
+                fail("a waiter must refuse once the version passes its target");
+            } catch (ExecutionException ex) {
+                assertTrue(ex.getCause().getMessage(), ex.getCause().getMessage().contains("newer"));
+            }
+            assertEquals(0, migration.applyCount.get());
+            assertNull(SchemaWatch.verifiedDatabase());
+        } finally {
+            holderHeartbeat.stop();
+        }
+    }
+
+    @Test
+    public void testClaimAtTheTargetWithMigrationsDisabledIsWaitedOnNotRefused() throws Exception {
+
+        // D4: the claim check comes before the runSchemaMigrationsOnStartup check, or this would
+        // throw "requires migration to 1" against a database already at 1.
+        final Claim[] live = new Claim[1];
+        final ClaimHeartbeat holderHeartbeat = liveNewerBuildClaimAtVersionOne(live);
+        try {
+            final TestMigration migration = new TestMigration(1);
+            final Future<Void> waiter =
+                    runInBackground(liveHolderWaiter(migration).withMigrationsDisabled());
+            Thread.sleep(LIVE_STALE_AFTER_MILLIS / 3);
+            assertFalse("waiting is not applying", waiter.isDone());
+
+            holderHeartbeat.stop();
+            SchemaVersionMarker.releaseClaim(database, live[0]);
+
+            waiter.get(30, TimeUnit.SECONDS);
+            assertEquals(0, migration.applyCount.get());
+        } finally {
+            holderHeartbeat.stop();
+        }
+    }
+
+    /** A claim of this build at version 1 whose holder recorded its last migration and died. */
+    private Claim deadSameBuildHolderAtTheTarget() throws DpException {
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1));
+        final Claim dead = SchemaVersionMarker.claimForMigration(database, 1, 1, "dead-host");
+        assertNotNull(dead);
+        return dead;
+    }
+
+    @Test
+    public void testDeadSameBuildHolderAtTheTargetIsTakenOverAndReleased() throws Exception {
+
+        // D4: with the startup check narrowed, this claim is no longer read as "current". It must
+        // stay takeable, or every process of the build waits for it until the manual clear. (Run
+        // against the runner with wait-only mode forced on, this test gives up at the deadline.)
+        final Claim dead = deadSameBuildHolderAtTheTarget();
+
+        final TestMigration migration = new TestMigration(1);
+        runner(List.of(migration), 1).run();
+
+        assertEquals("version 1 is recorded; nothing to apply", 0, migration.applyCount.get());
+        final MarkerState state = SchemaVersionMarker.read(database);
+        assertEquals(1, state.version());
+        assertFalse("released, so that the build can serve", state.migrating());
+        assertNull(state.claimToken());
+        assertNull(state.claimTargetVersion());
+        assertFalse(dead.token().isEmpty());
+        assertTrue(SchemaWatch.verifiedDatabase() == database);
+    }
+
+    @Test
+    public void testDeadSameBuildHolderAtTheTargetWithMigrationsDisabledIsNeverTakenOver()
+            throws Exception {
+
+        final Claim dead = deadSameBuildHolderAtTheTarget();
+
+        final TestMigration migration = new TestMigration(1);
+        final DpException ex = assertGivesUpAtTheClaimWait(new LeaseRunner(
+                database, adminDatabase, List.of(migration), 1,
+                SHORT_WAIT_MILLIS, STALE_AFTER_MILLIS, 200L).withMigrationsDisabled());
+
+        assertTrue(ex.getMessage(), ex.getMessage().contains("is disabled"));
+        assertTrue(ex.getMessage(), ex.getMessage().contains("clear the claim by hand"));
+        final MarkerState state = SchemaVersionMarker.read(database);
+        assertEquals("wait-only mode never takes over", dead.token(), state.claimToken());
+        assertEquals(0, state.takeoverCount());
+    }
+
+    @Test
+    public void testNewerBuildsClaimAtTheCapEndsTheWaiterAtTheDeadlineNotWithTheCapRefusal()
+            throws Exception {
+
+        // D5: the cap refusal would say the claim was "abandoned by 4 processes" and will not be
+        // taken over again, which is wrong about whose claim it is and what to do.
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1));
+        final Claim newer = SchemaVersionMarker.claimForMigration(database, 1, 2, "newer-build-host");
+        assertNotNull(newer);
+        LeaseTestSupport.setOnMarker(database, new Document(
+                "takeoverCount", SchemaMigrationRunner.MAX_TAKEOVERS_PER_VERSION));
+
+        final DpException ex = assertGivesUpAtTheClaimWait(new LeaseRunner(
+                database, adminDatabase, List.of(new TestMigration(1)), 1,
+                SHORT_WAIT_MILLIS, STALE_AFTER_MILLIS, 200L));
+
+        assertTrue(ex.getMessage(), ex.getMessage().contains("schema version 2, newer than"));
+        assertFalse(ex.getMessage(), ex.getMessage().contains("abandoned by"));
+        assertEquals(newer.token(), SchemaVersionMarker.read(database).claimToken());
+    }
+
+    @Test
+    public void testOlderWaiterDoesNotTakeOverOrReleaseANewerBuildsStaleClaim() throws Exception {
+
+        // Finding 5: a build of target 2 waits while a build of target 3 holds the claim, records
+        // 2, and dies partway into 3. Before #331 the older waiter took the claim over at 2,
+        // applied nothing, released it, and served data partly migrated to 3.
+        final Claim newer = SchemaVersionMarker.claimForMigration(database, 0, 3, "newer-build-host");
+        assertNotNull(newer);
+        SchemaVersionMarker.recordApplied(database, newer, 1, "v1 by the newer build");
+        SchemaVersionMarker.recordApplied(database, newer, 2, "v2 by the newer build");
+        SchemaVersionMarker.markApplying(database, newer, 3);
+
+        final TestMigration first = new TestMigration(1);
+        final TestMigration second = new TestMigration(2);
+        final DpException ex = assertGivesUpAtTheClaimWait(new LeaseRunner(
+                database, adminDatabase, List.of(first, second), 2,
+                SHORT_WAIT_MILLIS, STALE_AFTER_MILLIS, 200L));
+
+        assertTrue(ex.getMessage(), ex.getMessage().contains("schema version 3, newer than"));
+        final MarkerState state = SchemaVersionMarker.read(database);
+        assertTrue("never released", state.migrating());
+        assertEquals("never taken over", newer.token(), state.claimToken());
+        assertEquals(0, state.takeoverCount());
+        assertEquals(Integer.valueOf(3), state.applyingVersion());
+        assertEquals(0, first.applyCount.get() + second.applyCount.get());
+        assertNull(SchemaWatch.verifiedDatabase());
+    }
+
+    @Test
+    public void testClaimWithNoRecordedTargetAtTheTargetIsNotTakenOver() throws Exception {
+
+        // A claim written by a #292 build without #331 records no target. At or above this
+        // build's target it could be a newer build's migration stopped partway.
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1));
+        final Claim old = SchemaVersionMarker.claimForMigration(database, 1, 1, "pre-331-host");
+        assertNotNull(old);
+        SchemaVersionMarker.collection(database).updateOne(
+                new Document("_id", SchemaVersionMarker.MARKER_ID),
+                new Document("$unset", new Document("claimTargetVersion", "")));
+
+        final DpException ex = assertGivesUpAtTheClaimWait(new LeaseRunner(
+                database, adminDatabase, List.of(new TestMigration(1)), 1,
+                SHORT_WAIT_MILLIS, STALE_AFTER_MILLIS, 200L));
+        assertTrue(ex.getMessage(), ex.getMessage().contains("did not record"));
+        assertEquals(old.token(), SchemaVersionMarker.read(database).claimToken());
+    }
+
+    @Test
+    public void testClaimWithNoRecordedTargetBelowTheTargetIsTakenOver() throws Exception {
+
+        final Claim old = abandonedClaim("pre-331-host");
+        SchemaVersionMarker.collection(database).updateOne(
+                new Document("_id", SchemaVersionMarker.MARKER_ID),
+                new Document("$unset", new Document("claimTargetVersion", "")));
+
+        final TestMigration migration = new TestMigration(1);
+        runner(List.of(migration), 1).run();
+
+        assertEquals(1, migration.applyCount.get());
+        assertEquals(
+                "the takeover records the taker's target",
+                Integer.valueOf(1), migration.stateWhenApplied.claimTargetVersion());
+        assertFalse(old.token().equals(migration.stateWhenApplied.claimToken()));
+    }
+
+    @Test
+    public void testVersionReachingTheTargetBetweenTheReadAndTheTakeoverIsRefusedByTheFilter()
+            throws Exception {
+
+        // The waiter reads a claim with no recorded target below its target, and decides it may
+        // take it over. Before its write the version reaches the target. Only the filter is
+        // atomic with the swap, and it must refuse.
+        final Claim old = abandonedClaim("pre-331-host");
+        SchemaVersionMarker.collection(database).updateOne(
+                new Document("_id", SchemaVersionMarker.MARKER_ID),
+                new Document("$unset", new Document("claimTargetVersion", "")));
+        final AtomicBoolean advanced = new AtomicBoolean();
+        final MongoDatabase intercepted = LeaseTestSupport.interceptingMarkerWrites(
+                database, (filter, update) -> {
+                    if (filter.toJson().contains("heartbeatSeq") && advanced.compareAndSet(false, true)) {
+                        LeaseTestSupport.setOnMarker(database, new Document("version", 1));
+                    }
+                });
+
+        final TestMigration migration = new TestMigration(1);
+        assertGivesUpAtTheClaimWait(new LeaseRunner(
+                intercepted, adminDatabase, List.of(migration), 1,
+                SHORT_WAIT_MILLIS, STALE_AFTER_MILLIS, 200L));
+
+        assertTrue("the takeover must have been attempted", advanced.get());
+        final MarkerState state = SchemaVersionMarker.read(database);
+        assertEquals("the filter refused it", old.token(), state.claimToken());
+        assertTrue(state.migrating());
+        assertEquals(0, migration.applyCount.get());
+    }
+
+    // ------------------------------------------------------------------
+    // applyingVersion (#331, D5)
+    // ------------------------------------------------------------------
+
+    @Test
+    public void testUnclaimedApplyingAboveTheTargetIsRefusedAtStartup() throws Exception {
+
+        // Finding 5's manual-clear route: a newer build's migration 2 started, died, and an
+        // operator cleared the claim. The marker reads version 1, unclaimed. Without the record,
+        // a build of target 1 would serve data partly migrated to 2.
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1).append("applyingVersion", 2));
+
+        final TestMigration migration = new TestMigration(1);
+        try {
+            runner(List.of(migration), 1).run();
+            fail("expected a refusal");
+        } catch (DpException ex) {
+            assertTrue(ex.getMessage(), ex.getMessage().contains("was started on this database and not completed"));
+            assertTrue(ex.getMessage(), ex.getMessage().contains("Rolling back"));
+        }
+        assertEquals(0, migration.applyCount.get());
+        assertNull(SchemaWatch.verifiedDatabase());
+    }
+
+    @Test
+    public void testUnclaimedMarkerAtTheTargetWithApplyingAtOrBelowItIsRefusedAsCorrupt()
+            throws Exception {
+
+        LeaseTestSupport.setOnMarker(database, new Document("version", 1).append("applyingVersion", 1));
+        try {
+            runner(List.of(new TestMigration(1)), 1).run();
+            fail("expected a refusal");
+        } catch (DpException ex) {
+            assertTrue(ex.getMessage(), ex.getMessage().contains("inconsistent"));
+        }
+        assertNull(SchemaWatch.verifiedDatabase());
+    }
+
+    @Test
+    public void testApplyingVersionIsSetBeforeTheFirstOperationAndClearedByItsRecord()
+            throws Exception {
+
+        final TestMigration first = new TestMigration(1);
+        final TestMigration second = new TestMigration(2);
+        runner(List.of(first, second), 2).run();
+
+        assertEquals(Integer.valueOf(1), first.stateWhenApplied.applyingVersion());
+        assertEquals(Integer.valueOf(2), second.stateWhenApplied.applyingVersion());
+        assertEquals(
+                "the claim records its holder's target",
+                Integer.valueOf(2), first.stateWhenApplied.claimTargetVersion());
+        final MarkerState state = SchemaVersionMarker.read(database);
+        assertNull(state.applyingVersion());
+        assertNull("released with the claim", state.claimTargetVersion());
+    }
+
+    @Test
+    public void testApplyingVersionSurvivesTakeoverReleaseFailureAndTheManualClear()
+            throws Exception {
+
+        final Claim first = SchemaVersionMarker.claimForMigration(database, 0, 1, "first");
+        SchemaVersionMarker.markApplying(database, first, 1);
+
+        final Claim taken = SchemaVersionMarker.takeOverClaim(
+                database, first.token(), 0L, 1, "second", SchemaMigrationRunner.MAX_TAKEOVERS_PER_VERSION);
+        assertNotNull(taken);
+        assertEquals(Integer.valueOf(1), SchemaVersionMarker.read(database).applyingVersion());
+        assertEquals(Integer.valueOf(1), SchemaVersionMarker.read(database).claimTargetVersion());
+
+        SchemaVersionMarker.releaseClaim(database, taken);
+        MarkerState state = SchemaVersionMarker.read(database);
+        assertEquals("a release does not clear it", Integer.valueOf(1), state.applyingVersion());
+        assertNull("a release removes the claim's target", state.claimTargetVersion());
+
+        final Claim third = SchemaVersionMarker.claimForMigration(database, 0, 1, "third");
+        SchemaVersionMarker.markFailed(database, third, 1, "deliberate");
+        assertEquals(
+                "a failure mark does not clear it",
+                Integer.valueOf(1), SchemaVersionMarker.read(database).applyingVersion());
+
+        // the manual clear in doc/runbooks/schema-migration.md
+        SchemaVersionMarker.collection(database).updateOne(
+                new Document("_id", SchemaVersionMarker.MARKER_ID),
+                new Document("$set", new Document("migrating", false))
+                        .append("$unset", new Document("migratingSince", "")
+                                .append("migratingHost", "").append("claimToken", "")
+                                .append("heartbeatSeq", "").append("migratingHeartbeat", "")
+                                .append("takeoverCount", "").append("claimTargetVersion", "")
+                                .append("migrationFailed", "").append("migrationFailedVersion", "")
+                                .append("migrationFailedMessage", "")));
+        assertEquals(
+                "the manual clear does not clear it",
+                Integer.valueOf(1), SchemaVersionMarker.read(database).applyingVersion());
+
+        // a claim of this build, with applyingVersion at or below its target, resumes the
+        // migration and its record clears the field
+        final TestMigration migration = new TestMigration(1);
+        runner(List.of(migration), 1).run();
+        assertEquals(1, migration.applyCount.get());
+        state = SchemaVersionMarker.read(database);
+        assertEquals(1, state.version());
+        assertNull(state.applyingVersion());
+    }
+
+    // ------------------------------------------------------------------
+    // the quiet period after an ordinary claim (#331, D3)
+    // ------------------------------------------------------------------
+
+    @Test
+    public void testNoMigrationOperationRunsBeforeTheQuietPeriodHasPassed() throws Exception {
+
+        final long quietMillis = 800L;
+        final TestMigration migration = new TestMigration(1);
+        final LeaseRunner quiet = new LeaseRunner(
+                database, adminDatabase, List.of(migration), 1,
+                LONG_WAIT_MILLIS, LIVE_STALE_AFTER_MILLIS, 200L, quietMillis);
+
+        final long started = System.nanoTime();
+        final Future<Void> run = runInBackground(quiet);
+
+        Thread.sleep(quietMillis / 2);
+        final MarkerState during = SchemaVersionMarker.read(database);
+        assertTrue("the claim is held during the quiet period", during.migrating());
+        assertNull("nothing is started during it", during.applyingVersion());
+        assertEquals(0, migration.applyCount.get());
+        assertEquals(InitializationStatus.Phase.MIGRATING, InitializationStatus.current().phase());
+
+        run.get(30, TimeUnit.SECONDS);
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue("finished after " + elapsedMillis + " ms", elapsedMillis >= quietMillis);
+        assertEquals(1, migration.applyCount.get());
+    }
+
+    @Test
+    public void testTestSeamConstructorsDoNotWaitTheQuietPeriod() throws Exception {
+
+        final long started = System.nanoTime();
+        new SchemaMigrationRunner(database, adminDatabase, List.of(new TestMigration(1)), 1).run();
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(
+                "took " + elapsedMillis + " ms",
+                elapsedMillis < SchemaMigrationRunner.CLAIM_QUIET_PERIOD_MILLIS / 2);
+        assertEquals(1, SchemaVersionMarker.read(database).version());
     }
 
     // ------------------------------------------------------------------

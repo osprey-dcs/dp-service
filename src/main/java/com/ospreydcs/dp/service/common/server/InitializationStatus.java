@@ -21,7 +21,13 @@ public final class InitializationStatus {
         /** This process holds the migration claim and is applying a migration. */
         MIGRATING,
         /** Another process holds the migration claim and this one is waiting for it. */
-        WAITING
+        WAITING,
+        /**
+         * The service was serving and has left, because the database schema is being migrated or
+         * no longer matches this build (issue #331). Terminal for the process: the setters below
+         * leave it alone, since the process is draining and about to exit.
+         */
+        SCHEMA_CHANGED
     }
 
     /**
@@ -54,20 +60,35 @@ public final class InitializationStatus {
     }
 
     public static synchronized void setStarting() {
-        if (current.phase() != Phase.STARTING) {
+        if (current.phase() != Phase.STARTING && current.phase() != Phase.SCHEMA_CHANGED) {
             current = new Snapshot(Phase.STARTING, 0, 0, System.nanoTime(), current.takeoverEnabled());
         }
     }
 
     public static synchronized void setMigrating(int migrationVersion, int targetVersion) {
+        if (current.phase() == Phase.SCHEMA_CHANGED) {
+            return;
+        }
         current = new Snapshot(
                 Phase.MIGRATING, migrationVersion, targetVersion, System.nanoTime(),
                 current.takeoverEnabled());
     }
 
     public static synchronized void setWaiting() {
-        if (current.phase() != Phase.WAITING) {
+        if (current.phase() != Phase.WAITING && current.phase() != Phase.SCHEMA_CHANGED) {
             current = new Snapshot(Phase.WAITING, 0, 0, System.nanoTime(), current.takeoverEnabled());
+        }
+    }
+
+    /**
+     * Records that the service has left because the schema changed under it (issue #331). Once
+     * set it stays set for the life of the process; {@link #resetForTest()} is the only way back,
+     * and every test that drives a leave calls it in its tear-down, since this class is static.
+     */
+    public static synchronized void setSchemaChanged() {
+        if (current.phase() != Phase.SCHEMA_CHANGED) {
+            current = new Snapshot(
+                    Phase.SCHEMA_CHANGED, 0, 0, System.nanoTime(), current.takeoverEnabled());
         }
     }
 
@@ -91,6 +112,8 @@ public final class InitializationStatus {
             case WAITING -> "service is initializing: waiting for a schema migration running in "
                     + "another process";
             case STARTING -> "service is initializing";
+            case SCHEMA_CHANGED -> "service is leaving: the database schema is being migrated or "
+                    + "has changed; see the log";
         };
     }
 

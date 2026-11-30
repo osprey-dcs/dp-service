@@ -81,6 +81,15 @@ public class SchemaVersionMarker {
 
     static final int MIGRATION_FAILED_MESSAGE_MAX_LENGTH = 1000;
 
+    // The schema version the claim's holder migrates to (#331). Written with the claim and the
+    // takeover, removed by releaseClaim(); lives as long as the claim.
+    static final String FIELD_CLAIM_TARGET_VERSION = "claimTargetVersion";
+
+    // A migration started and not recorded (#331): set before a migration's first operation,
+    // removed only by the recordApplied() of that migration. Survives a release, a failure mark, a
+    // takeover and the manual clear, because it describes the data, not the claim.
+    static final String FIELD_APPLYING_VERSION = "applyingVersion";
+
     static final String FIELD_APPLIED_VERSION = "version";
     static final String FIELD_APPLIED_DESCRIPTION = "description";
     static final String FIELD_APPLIED_AT = "appliedAt";
@@ -97,17 +106,22 @@ public class SchemaVersionMarker {
      * <p>{@code claimToken} is null on a marker that is not claimed and on a claim written by a
      * build that predates the lease (1.16.0); such a claim has no heartbeat to watch and is never
      * taken over.
+     *
+     * <p>{@code claimTargetVersion} is null on a marker that is not claimed and on a claim written
+     * by a build that predates issue #331. {@code applyingVersion} is null unless a migration was
+     * started and its version not yet recorded; see {@link #markApplying}.
      */
     public record MarkerState(boolean present, int version, boolean migrating,
                               Instant migratingSince, String migratingHost,
                               String claimToken, long heartbeatSeq, Instant migratingHeartbeat,
                               int takeoverCount, boolean migrationFailed,
-                              Integer migrationFailedVersion, String migrationFailedMessage) {
+                              Integer migrationFailedVersion, String migrationFailedMessage,
+                              Integer claimTargetVersion, Integer applyingVersion) {
 
         public static MarkerState absent() {
             return new MarkerState(
                     false, VERSION_UNMANAGED, false, null, null,
-                    null, 0L, null, 0, false, null, null);
+                    null, 0L, null, 0, false, null, null, null, null);
         }
     }
 
@@ -161,6 +175,8 @@ public class SchemaVersionMarker {
         final Number failedVersion = readNumber(marker, FIELD_MIGRATION_FAILED_VERSION);
         final Number heartbeatSeq = readNumber(marker, FIELD_HEARTBEAT_SEQ);
         final Number takeoverCount = readNumber(marker, FIELD_TAKEOVER_COUNT);
+        final Number claimTargetVersion = readNumber(marker, FIELD_CLAIM_TARGET_VERSION);
+        final Number applyingVersion = readNumber(marker, FIELD_APPLYING_VERSION);
         return new MarkerState(
                 true,
                 version,
@@ -173,7 +189,9 @@ public class SchemaVersionMarker {
                 takeoverCount == null ? 0 : takeoverCount.intValue(),
                 Boolean.TRUE.equals(marker.get(FIELD_MIGRATION_FAILED)),
                 failedVersion == null ? null : failedVersion.intValue(),
-                readString(marker, FIELD_MIGRATION_FAILED_MESSAGE));
+                readString(marker, FIELD_MIGRATION_FAILED_MESSAGE),
+                claimTargetVersion == null ? null : claimTargetVersion.intValue(),
+                applyingVersion == null ? null : applyingVersion.intValue());
     }
 
     // The lease fields are read leniently: a value of an unexpected type reads as absent rather
@@ -255,10 +273,16 @@ public class SchemaVersionMarker {
      * every waiter read this healthy claim as failed and exit at once, on this migration and every
      * later one, since nothing else removes it.
      *
+     * <p><b>The claim records its holder's target (issue #331)</b>, as {@code claimTargetVersion},
+     * so that a waiter can tell a claim it may take over from a newer build's, which it must not
+     * touch; see {@link #takeOverClaim}.
+     *
+     * @param targetVersion the schema version the claimant migrates to
      * @return the claim, or null if it was refused
      */
     public static Claim claimForMigration(
-            MongoDatabase database, int observedVersion, String host) throws DpException {
+            MongoDatabase database, int observedVersion, int targetVersion, String host)
+            throws DpException {
 
         final String token = newClaimToken();
         final Document claimed;
@@ -276,6 +300,7 @@ public class SchemaVersionMarker {
                             Updates.set(FIELD_HEARTBEAT_SEQ, 0L),
                             Updates.currentDate(FIELD_MIGRATING_HEARTBEAT),
                             Updates.set(FIELD_TAKEOVER_COUNT, 0),
+                            Updates.set(FIELD_CLAIM_TARGET_VERSION, targetVersion),
                             Updates.unset(FIELD_MIGRATION_FAILED),
                             Updates.unset(FIELD_MIGRATION_FAILED_VERSION),
                             Updates.unset(FIELD_MIGRATION_FAILED_MESSAGE)),
@@ -296,6 +321,16 @@ public class SchemaVersionMarker {
      * defeats every one of them. It also requires that the claim is not marked failed and that
      * {@code takeoverCount} is below {@code maxTakeovers}; a missing count is 0.
      *
+     * <p><b>It admits only a claim this build may hold (issue #331)</b>: one whose
+     * {@code claimTargetVersion} is at or below {@code targetVersion}, or, for a claim written
+     * before that field existed, one whose recorded version is below {@code targetVersion}. Below
+     * the target the previous holder's work up to this build's target is the same whichever build
+     * it was; at or above it, a claim with no recorded target could be a newer build's migration
+     * stopped partway, and taking it over would let this older build release it and serve data
+     * partly migrated past its schema. The test is in the filter, not in the caller, because
+     * {@link #recordApplied} does not move the heartbeat: the version can change between the
+     * caller's read and this write, and only the filter is atomic with the swap.
+     *
      * <p><b>The returned claim's version comes from the document this write returned</b>, not from
      * the caller's earlier read. The filter does not include the version and {@link #recordApplied}
      * does not move the heartbeat, so the holder may have recorded a migration between the two. The
@@ -309,8 +344,8 @@ public class SchemaVersionMarker {
      * @return the new claim, or null if it was refused
      */
     public static Claim takeOverClaim(
-            MongoDatabase database, String observedToken, long observedSeq, String host,
-            int maxTakeovers) throws DpException {
+            MongoDatabase database, String observedToken, long observedSeq, int targetVersion,
+            String host, int maxTakeovers) throws DpException {
 
         final String token = newClaimToken();
         final Document claimed;
@@ -323,13 +358,15 @@ public class SchemaVersionMarker {
                             Filters.eq(FIELD_HEARTBEAT_SEQ, observedSeq),
                             Filters.ne(FIELD_MIGRATION_FAILED, true),
                             // not(gte) rather than lt: it also matches a missing count
-                            Filters.not(Filters.gte(FIELD_TAKEOVER_COUNT, maxTakeovers))),
+                            Filters.not(Filters.gte(FIELD_TAKEOVER_COUNT, maxTakeovers)),
+                            mayBeHeldBy(targetVersion)),
                     Updates.combine(
                             Updates.set(FIELD_CLAIM_TOKEN, token),
                             Updates.set(FIELD_HEARTBEAT_SEQ, 0L),
                             Updates.currentDate(FIELD_MIGRATING_HEARTBEAT),
                             Updates.set(FIELD_MIGRATING_SINCE, Instant.now()),
                             Updates.set(FIELD_MIGRATING_HOST, host),
+                            Updates.set(FIELD_CLAIM_TARGET_VERSION, targetVersion),
                             Updates.inc(FIELD_TAKEOVER_COUNT, 1)),
                     new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
         } catch (MongoException ex) {
@@ -346,6 +383,28 @@ public class SchemaVersionMarker {
                             + "document is corrupt and must be repaired manually");
         }
         return new Claim(token, version.intValue());
+    }
+
+    /**
+     * The condition under which a build migrating to {@code targetVersion} may hold a claim it
+     * finds on the marker; see {@link #takeOverClaim}.
+     */
+    static Bson mayBeHeldBy(int targetVersion) {
+        return Filters.or(
+                Filters.lte(FIELD_CLAIM_TARGET_VERSION, targetVersion),
+                Filters.and(
+                        Filters.exists(FIELD_CLAIM_TARGET_VERSION, false),
+                        Filters.lt(FIELD_VERSION, targetVersion)));
+    }
+
+    /**
+     * The same test as {@link #mayBeHeldBy}, against a marker already read, so that a waiter does
+     * not attempt a takeover the filter would refuse.
+     */
+    public static boolean mayBeHeldBy(MarkerState state, int targetVersion) {
+        return state.claimTargetVersion() != null
+                ? state.claimTargetVersion() <= targetVersion
+                : state.version() < targetVersion;
     }
 
     private static String newClaimToken() {
@@ -438,6 +497,10 @@ public class SchemaVersionMarker {
      * <p>An advanced version is progress, so this also resets {@code takeoverCount}: the cap on
      * takeovers is per version.
      *
+     * <p><b>This is the only write that removes {@code applyingVersion}</b> (issue #331), in the
+     * same update that records the version, so that there is no instant at which a partly applied
+     * migration is invisible.
+     *
      * @throws ClaimLostException if the claim is no longer this process's
      */
     public static void recordApplied(
@@ -455,6 +518,7 @@ public class SchemaVersionMarker {
                             Updates.set(FIELD_VERSION, version),
                             Updates.set(FIELD_UPDATED_AT, Instant.now()),
                             Updates.set(FIELD_TAKEOVER_COUNT, 0),
+                            Updates.unset(FIELD_APPLYING_VERSION),
                             Updates.push(FIELD_APPLIED_MIGRATIONS, applied)));
         } catch (MongoException ex) {
             throw new DpException(
@@ -484,6 +548,9 @@ public class SchemaVersionMarker {
      * deliberately <b>not</b> called after a failed one, so that a database left in an unknown
      * state blocks subsequent startups until an operator has looked at it.
      *
+     * <p>It removes {@code claimTargetVersion}, which belongs to the claim, and leaves
+     * {@code applyingVersion}, which belongs to the data (issue #331).
+     *
      * @throws ClaimLostException if the claim is no longer this process's
      */
     public static void releaseClaim(MongoDatabase database, Claim claim) throws DpException {
@@ -499,7 +566,8 @@ public class SchemaVersionMarker {
                             Updates.unset(FIELD_CLAIM_TOKEN),
                             Updates.unset(FIELD_HEARTBEAT_SEQ),
                             Updates.unset(FIELD_MIGRATING_HEARTBEAT),
-                            Updates.unset(FIELD_TAKEOVER_COUNT)));
+                            Updates.unset(FIELD_TAKEOVER_COUNT),
+                            Updates.unset(FIELD_CLAIM_TARGET_VERSION)));
         } catch (MongoException ex) {
             throw new DpException("error releasing schema migration claim: " + ex.getMessage(), ex);
         }
@@ -552,13 +620,49 @@ public class SchemaVersionMarker {
     }
 
     /**
+     * Records that migration {@code version} is about to start, before its first operation
+     * (issue #331).
+     *
+     * <p>The field survives everything but the {@link #recordApplied} of that migration: a
+     * release, a failure mark, a takeover and the manual clear. So at every instant a migration
+     * that was started and not completed is visible on the marker. A build whose target is below
+     * it never serves the database, and a build at or above it resumes the migration. Without it,
+     * a newer build's migration abandoned partway and then cleared by hand would read as a
+     * database at the older build's version, and the older build would serve it.
+     *
+     * @throws ClaimLostException if the claim is no longer this process's
+     */
+    public static void markApplying(MongoDatabase database, Claim claim, int version)
+            throws DpException {
+
+        final UpdateResult result;
+        try {
+            result = collection(database).updateOne(
+                    heldBy(claim), Updates.set(FIELD_APPLYING_VERSION, version));
+        } catch (MongoException ex) {
+            throw new DpException(
+                    "error recording the start of schema migration version " + version + ": "
+                            + ex.getMessage(), ex);
+        }
+
+        if (result.getMatchedCount() == 0) {
+            throw claimWriteMatchedNothing(
+                    database, claim, "record the start of schema migration version " + version,
+                    "schema migration version " + version + " was not started: the marker "
+                            + "document is gone. It was deleted or replaced while this process "
+                            + "held the migration claim. See doc/runbooks/schema-migration.md.");
+        }
+    }
+
+    /**
      * Marks the held claim as failed, so that no process takes it over: a migration that threw
      * would throw again, and the database is partway through an ordered set of changes that an
      * operator must look at.
      *
      * <p>The message is stored for the operator and for the waiting processes' error text. It is
      * passed through {@link SecretRedactor} (a driver message can quote the connection string) and
-     * truncated.
+     * truncated. {@code applyingVersion} is left as it is: the migration was started and not
+     * completed.
      *
      * @throws ClaimLostException if the claim is no longer this process's
      */

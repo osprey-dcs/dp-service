@@ -57,6 +57,7 @@ public class DpMetrics {
     public static final String METRIC_SCHEMA_MIGRATION_ACTIVE = "dp.schema.migration.active";
     public static final String METRIC_SCHEMA_MIGRATION_TAKEOVER_ENABLED =
             "dp.schema.migration.takeover.enabled";
+    public static final String METRIC_SCHEMA_WATCH_READ_AGE = "dp.schema.watch.read.age";
 
     // attribute keys — the complete vocabulary (D8), nothing else
 
@@ -308,6 +309,32 @@ public class DpMetrics {
                     final Boolean value = enabled.get();
                     if (value != null) {
                         measurement.record(value ? 1 : 0, attributes);
+                    }
+                });
+    }
+
+    /**
+     * Registers the gauge of seconds since the schema watch last read the schema version marker
+     * (issue #331): near the watch interval on a healthy service, growing without bound on a
+     * watch that has stopped reading, whether its reads fail (logged) or hang (nothing else shows
+     * it).
+     *
+     * <p><b>It records nothing while the supplier returns null</b>: before the service is ready,
+     * after the watch has stopped, and in a service with no Mongo client.
+     */
+    public static AutoCloseable registerSchemaWatchReadAge(
+            String serviceName, java.util.function.Supplier<Double> ageSeconds) {
+
+        final Attributes attributes = Attributes.of(ATTR_SERVICE, serviceName);
+        return meter().gaugeBuilder(METRIC_SCHEMA_WATCH_READ_AGE)
+                .setDescription(
+                        "seconds since the schema watch last read the schema version marker; "
+                                + "absent while no watch is running")
+                .setUnit(UNIT_SECONDS)
+                .buildWithCallback(measurement -> {
+                    final Double value = ageSeconds.get();
+                    if (value != null) {
+                        measurement.record(value, attributes);
                     }
                 });
     }
