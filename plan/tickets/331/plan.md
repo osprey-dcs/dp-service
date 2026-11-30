@@ -864,7 +864,8 @@ Departures from the plan as merged, made during implementation. None changes a d
 
 Measured 2026-11-30 with the shaded jar built from this branch, JDK 21, against a throwaway
 `mongo:8.0` (standalone), with an ingestion service and a producer sending one single-sample
-request every 100 ms over `ingestDataBidiStream`.
+request every 100 ms over `ingestDataBidiStream` (scenarios 3 and 4 used the query and annotation
+services; their setup is given there).
 
 1. **Leave on a claim.** A newer-build claim (`claimTargetVersion: 6`) written with `mongosh` 4 s
    into the stream. The watch saw it 2.9 s later (one interval); the producer's stream ended
@@ -877,11 +878,39 @@ request every 100 ms over `ingestDataBidiStream`.
    ordinary **`ACK`** (ingestion acknowledges on enqueue), and the duplicate key (`E11000` on
    `buckets._id`) appears only in the service log and the request status. A producer does not see
    it on the stream. Finding 8 holds; the out-of-scope item stands.
-3. **Not measured**: the `querySamplesStream` and export drain. The integration tests cover a
-   cancelled stream's dispatch; the export's interruption at 10 s follows from `fini()` unchanged.
-4. **Not measured**: a `SIGTERM` during a slow leave drain. The ordering is pinned by
-   `testStopDuringTheDrainWaitsForItBeforeShuttingTelemetryDown`; the 143 status was measured on
-   JDK 21 with a minimal program during planning (D2) and is what (5) and (7) show for a plain stop.
+3. **A slow `querySamplesStream` and an HDF5 export, then a claim.** Query and annotation
+   services over 30,000 buckets (100 PVs, 300 s at 1 kHz). The stream's reader took one ~3 MB
+   message a second; the export, a 300 s dataset of all 100 PVs, takes 19.7 s uninterrupted. A
+   claim written 4 s in was seen 1.6 s later by both services.
+   - **Query**: the stream's dispatcher was parked on the outbound gate; the cancel freed it at
+     once (`dp.outcome` `abandoned`, logged as a slow query). The client got one message already
+     buffered, then `CANCELLED`, 2.0 s after the leave. **The drain took 0.11 s**; exit **4**.
+   - **Annotation**: the export's caller got **`CANCELLED` within 3 ms of the leave** and no file
+     path. The job is not cancellable and ran on: `fini()`'s first 10 s wait timed out, the
+     interrupt ended it as a `MongoInterruptedException` on its next `getMore`, and its error
+     response, sent to a server already terminated, threw `RejectedExecutionException`, which the
+     worker caught and logged as a dropped job. **The drain took 10.75 s**; exit **4**.
+   - **The interrupted export leaves a truncated `.h5` file** at its final path (479 MB of
+     571 MB). Pre-existing: any stop that interrupts an export does the same, and so does (4).
+     Not a #331 change; it belongs to the export path.
+4. **A `SIGTERM` during the annotation's drain of (3).** Two findings, one fixed here.
+   - **The HDF5 library fails an export at the signal.** With the `SIGTERM` 3 s into the drain
+     the job failed at once with `H5G_loc(): invalid file ID`: the native library's open file was
+     invalidated as shutdown began (mechanism not identified; nothing in the jar registers a Java
+     hook). The drain then finished, the hook went on, and the exit was **143** 0.6 s after the
+     signal. Measured on macOS only.
+   - To hold the drain longer than the signal, the Mongo container was paused right after the
+     leave, so the job sat in a socket read. The `SIGTERM` came 3 s later; the hook waited on the
+     drain latch until `fini()`'s two 10 s waits ran out, and the process exited **143**,
+     **17.3 s after the signal**. The hook waited for the drain, as D2 requires.
+   - **Telemetry did not shut down after the drain: departure, fixed.** The Prometheus endpoint
+     stopped answering **0.17 s after the signal**, with the drain running 17 s more. The cause is
+     the OpenTelemetry SDK's own JVM shutdown hook, which `DpTelemetry` left enabled since #212 as
+     "harmless alongside" `stopServer()`; the JVM runs every hook at once, so it closed the
+     provider at the signal, on every `SIGTERM`, not only a leave. `DpTelemetry.init()` now calls
+     `disableShutdownHook()`, and `DpTelemetryPrometheusTest.testTelemetryIsShutDownOnlyByTheServerStop`
+     (a child JVM scraping from a hook) failed before the change and passes after. Re-measured
+     with the fix: the endpoint answered until 0.4 s before the exit, after the drain.
 5. **`SIGTERM` with a producer still streaming.** Exit **143** after **30.6 s**: the stream ended
    `CANCELLED` at 30.0 s, after the termination wait. 316 sent, 316 acknowledged, **all 316
    persisted**; before #331 the one queued request was lost on every stop. One departure in what an
@@ -902,7 +931,8 @@ request every 100 ms over `ingestDataBidiStream`.
 8. The full `SIGTERM` time of (5) was 30.6 s with the drain finding an empty queue, inside the 90 s
    recommendation; the 56 s figure is the bound when `fini()`'s waits are used in full.
 
-No departure changes D2: no request was enqueued after the drain finished.
+No departure changes D2: no request was enqueued after the drain finished. The one departure,
+(4)'s telemetry order, was a pre-existing defect in `DpTelemetry`, fixed in this PR.
 
 ## Out of scope
 
