@@ -520,8 +520,9 @@ upgrade.
   remove it; a build below that version refuses to start, where before it served data partway into
   the newer schema. The ways forward are to fix forward, to restore a backup, or, where the
   migration's own note says the previous build may serve its partial state, to remove the field by
-  hand; every service stopped first in each case. A migration that failed in its first minute
-  changed nothing and rolls back as before. See
+  hand; every service stopped first in each case. A migration that failed during the one-minute
+  quiet period after an ordinary claim changed nothing and rolls back as before; after a takeover
+  there is no quiet period. See
   [Rolling back](https://github.com/osprey-dcs/dp-service/blob/main/doc/runbooks/schema-migration.md#rolling-back).
 - **A stop cancels calls still open after 30 seconds**, where it used to leave them open while the
   handler stopped. An ingestion producer sees its stream end with `CANCELLED`. A request the

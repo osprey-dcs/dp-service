@@ -579,7 +579,13 @@ public abstract class GrpcServerBase {
             if (QueueHandlerBase.isFatal(throwable)) {
                 haltProcess(EXIT_STATUS_FATAL_ERROR);
             }
-            // otherwise nothing more can be reported; the shutdown below is what matters
+            // A step above may not have run (the gate or health left part-way): say so if the
+            // log can. The shutdown below is what matters, so a throw here is dropped.
+            try {
+                LOGGER.error("leaving service ({}) did not complete every step", reason, throwable);
+            } catch (Throwable ignored) {
+                // nothing more can be reported
+            }
         } finally {
             toShutDown.shutdownNow();
         }
@@ -644,19 +650,21 @@ public abstract class GrpcServerBase {
             drain = drainComplete;
         }
 
+        // First, so that a draining process leaves the load balancer's endpoints while it still
+        // has a handler to drain into. This sets every name NOT_SERVING, "liveness" included; a
+        // stopping process has no use for a liveness probe. It also completes every health Watch,
+        // which would otherwise hold the shutdown below for its whole timeout. Ahead of the
+        // watch's stop, which can wait up to SCHEMA_WATCH_STOP_WAIT_MILLIS for a read in
+        // progress: health would read SERVING for that long after the signal.
+        final GrpcHealthService health = healthService;
+        if (health != null) {
+            health.enterTerminalState();
+        }
+
         // After releasing the lock: stop() waits for a read in progress, and a leave result from
         // that read takes the lock in leaveService(), where it finds STOPPING and does nothing.
         if (watch != null) {
             watch.stop();
-        }
-
-        // First, so that a draining process leaves the load balancer's endpoints while it still
-        // has a handler to drain into. This sets every name NOT_SERVING, "liveness" included; a
-        // stopping process has no use for a liveness probe. It also completes every health Watch,
-        // which would otherwise hold the shutdown below for its whole timeout.
-        final GrpcHealthService health = healthService;
-        if (health != null) {
-            health.enterTerminalState();
         }
 
         final Server toStop = server;

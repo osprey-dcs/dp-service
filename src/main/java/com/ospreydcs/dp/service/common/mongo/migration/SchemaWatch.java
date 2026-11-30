@@ -334,7 +334,7 @@ public final class SchemaWatch {
                     "the schema watch has not read the schema version marker for {} s ({} failed "
                             + "read(s)); last error: {}",
                     TimeUnit.NANOSECONDS.toSeconds(now - lastSuccessNanos), failuresInRun + 1,
-                    ex.getMessage());
+                    ex.getMessage(), ex);
         }
         failuresInRun++;
     }
