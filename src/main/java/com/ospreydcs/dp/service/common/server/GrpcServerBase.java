@@ -417,6 +417,7 @@ public abstract class GrpcServerBase {
             // Also outside that try, and under its own catch: a watch that fails to start is
             // logged and the server serves unwatched, which is the behavior before #331.
             try {
+                beforeSchemaWatchStart();
                 startWatch();
             } catch (Throwable throwable) {
                 if (QueueHandlerBase.isFatal(throwable)) {
@@ -511,6 +512,13 @@ public abstract class GrpcServerBase {
                         SchemaWatch.SCHEMA_WATCH_INTERVAL_MILLIS);
             }
         }
+    }
+
+    /**
+     * Called on the init thread after the server became ready and before the schema watch is
+     * started. A no-op; the test overrides it to run a stop in exactly that gap.
+     */
+    protected void beforeSchemaWatchStart() {
     }
 
     /**
@@ -752,6 +760,11 @@ public abstract class GrpcServerBase {
     /** The thread running initialization, or null before {@link #start()}; for the test. */
     Thread getInitThread() {
         return initThread;
+    }
+
+    /** The health service, or null before {@link #start()}; for the test. */
+    GrpcHealthService getHealthService() {
+        return healthService;
     }
 
     /** The running schema watch, or null; for the test. */
