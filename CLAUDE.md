@@ -1350,6 +1350,17 @@ complete. Shutting the SDK down first sent every one of those into a closed prov
 is idempotent (`handler = null`, plus `QueueHandlerBase`'s own `shutdownRequested` guard), so the
 JVM shutdown hook and `blockUntilShutdown()` cannot double-drain.
 
+**The SDK's own shutdown hook is disabled, and that is what makes the order hold on a `SIGTERM`.**
+The JVM runs every hook at once, so `AutoConfiguredOpenTelemetrySdk`'s hook closed the provider and
+the Prometheus endpoint at the signal, beside `stopServer()` and ahead of the drain it was ordering
+telemetry after. From #212 until #331's Task 9 measured it, the ordering above held only for a
+stop that was not a signal: on a `SIGTERM` during a drain the endpoint went down 0.17 s after the
+signal and the drain ran on for 17 s. `DpTelemetry.init()` calls `disableShutdownHook()`;
+`stopServer()`'s `shutdown()` is the only one and flushes the final export.
+`DpTelemetryPrometheusTest.testTelemetryIsShutDownOnlyByTheServerStop` scrapes from a hook in a
+child JVM. Log4j's hook does the same to logging and is not disabled, which is why a stop's last
+log lines are missing (`doc/running.md`).
+
 ### Instrumentation must never disturb the request it measures
 
 Recordings happen in a `finally` on the response path, after the client's response has gone out. An

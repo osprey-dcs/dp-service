@@ -503,6 +503,11 @@ upgrade.
   calls still open after its 30-second wait, so that the queue stops filling. A request still being
   handled ten seconds into the drain is still interrupted, and one in flight on a call that is
   cancelled is still lost.
+- **A `SIGTERM` no longer closes the metrics endpoint before the service has drained.** The
+  OpenTelemetry SDK's own shutdown hook closed it as soon as the signal arrived, so the
+  measurements the draining requests recorded were lost, and the endpoint stopped answering
+  while the process was still at work. It now closes once the drain is done, just before the
+  process exits.
 
 ### Behavior changes
 

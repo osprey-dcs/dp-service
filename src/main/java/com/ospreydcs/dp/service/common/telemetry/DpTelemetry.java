@@ -133,10 +133,16 @@ public class DpTelemetry {
             // environment variable or a -Dotel.* system property still wins.
             //
             // setResultAsGlobal() is deliberately not called: it opts into registering this SDK as
-            // GlobalOpenTelemetry, which the class javadoc explains must not happen. Nor is
-            // disableShutdownHook() — the SDK's own JVM hook flushing a final export is wanted, and
-            // is harmless alongside the explicit shutdown() from stopServer().
+            // GlobalOpenTelemetry, which the class javadoc explains must not happen.
+            //
+            // disableShutdownHook(): GrpcServerBase.stopServer() is the only thing that shuts
+            // telemetry down, after the handler has drained, and its shutdown() flushes a final
+            // export. The SDK's own hook is not harmless beside it: the JVM runs every hook at
+            // once, so it closed the provider and the Prometheus endpoint at the signal, while the
+            // drain was still recording (issue #331, Task 9: down 0.17 s after a SIGTERM, with the
+            // drain running for 17 s more). DpTelemetryPrometheusTest pins it.
             sdk = AutoConfiguredOpenTelemetrySdk.builder()
+                    .disableShutdownHook()
                     .addPropertiesSupplier(() -> properties)
                     .build()
                     .getOpenTelemetrySdk();
