@@ -216,17 +216,31 @@ public abstract class QueueHandlerBase {
          * rather than on {@code requestQueue}, so it never runs a job, and a handler that loses
          * every worker this way keeps accepting requests and executes none of them. The catch is
          * therefore {@code Throwable}, and it wraps the poll as well as the job.
+         *
+         * <p><b>Once shutdown is requested, a worker exits only when a poll returns no job</b>
+         * (issue #331), not before polling. A job queued when {@link #fini()} began is run, and a
+         * thread blocked in {@link #enqueueJob} gets its slot and its job is run too. Ingestion
+         * acknowledges on enqueue, so the queued job was an acknowledged request that the old
+         * test-before-poll loop abandoned on every shutdown. An idle worker still sees shutdown
+         * one {@link #POLL_TIMEOUT_MILLIS} later, and {@code fini()}'s two waits stay the outer
+         * bound: a producer that keeps the queue full holds the drain only until the first wait,
+         * after which the workers are interrupted. The queue empties only once nothing fills it,
+         * which is why the server cancels its open calls before draining.
          */
         public void run() {
             try {
-                while (!Thread.currentThread().isInterrupted() && !shutdownRequested.get()) {
+                boolean lastPollReturnedJob = false;
+                while (!Thread.currentThread().isInterrupted()
+                        && (!shutdownRequested.get() || lastPollReturnedJob)) {
 
                     HandlerJob job = null;
+                    lastPollReturnedJob = false;
                     try {
                         // poll for next queue item with a timeout
                         job = (HandlerJob) queue.poll(POLL_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
 
                         if (job != null) {
+                            lastPollReturnedJob = true;
                             executeJob(job);
                         }
                     } catch (InterruptedException ex) {

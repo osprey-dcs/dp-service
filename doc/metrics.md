@@ -417,7 +417,9 @@ saturation is `workers.active` pinned at `workers.max` with `queue.wait` climbin
 A service binds its ports first and initializes afterwards, and initialization includes any
 pending schema migration, which can take hours
 ([#293](https://github.com/osprey-dcs/dp-service/issues/293)). These four gauges say where a
-process is in that. The metrics endpoint answers throughout.
+process is in that, and a fifth says whether a serving process is still watching for a migration
+([#331](https://github.com/osprey-dcs/dp-service/issues/331)). The metrics endpoint answers
+throughout.
 
 | Metric | Type | Unit | Attributes | Meaning |
 |---|---|---|---|---|
@@ -425,9 +427,10 @@ process is in that. The metrics endpoint answers throughout.
 | `dp.service.init.elapsed` | gauge | s | `dp.service` | Seconds since startup while initializing; the final initialization time once ready |
 | `dp.schema.migration.active` | gauge | — | `dp.service` | 1 while this process is applying a schema migration, else 0 |
 | `dp.schema.migration.takeover.enabled` | gauge | — | `dp.service` | 1 if this service can take over an abandoned migration, 0 if it cannot |
+| `dp.schema.watch.read.age` | gauge | s | `dp.service` | Seconds since the serving process last read the schema version marker |
 
 In a scrape: `dp_service_ready`, `dp_service_init_elapsed_seconds`, `dp_schema_migration_active`,
-`dp_schema_migration_takeover_enabled`.
+`dp_schema_migration_takeover_enabled`, `dp_schema_watch_read_age_seconds`.
 
 - **A hung initialization is `ready` 0 with `init.elapsed` climbing**, on a pod whose liveness
   probe passes. During a migration that is expected, for as long as the migration takes; the
@@ -449,6 +452,23 @@ In a scrape: `dp_service_ready`, `dp_service_init_elapsed_seconds`, `dp_schema_m
   reports **no value** until the check has run, a moment after startup, so that "not yet known" is
   never read as "refused"; the ingestion stream service has no database connection and never
   reports it.
+
+- **`schema.watch.read.age` growing means the service can no longer see a migration start.** A
+  serving process reads the schema version marker every 5 s and leaves service when a migration
+  starts ([runbook](runbooks/schema-migration.md#what-a-running-service-does-when-a-migration-starts)).
+  Healthy, the gauge stays between 0 and about 5. A read that fails is logged at `warn` and changes
+  nothing, by design: leaving on a failed read would restart every service at once in a database
+  blip. During an outage the data path fails too, so that case is visible elsewhere. **The case the
+  gauge exists for is a watch that stops reading without failing**: a read stuck on a connection
+  that has stopped answering, or a scheduler thread that has died. Each read is bounded at 2 s on
+  the client, so neither should happen, and nothing but this gauge would show it if one did:
+
+  ```promql
+  dp_schema_watch_read_age_seconds > 60
+  ```
+
+  It reports **no value** before the service is ready, once it has begun to stop or leave, and on
+  the ingestion stream service, which has no database connection.
 
 The phase of initialization is not an attribute, since the attribute vocabulary is closed and a
 numeric code is not something to read off a dashboard. The reason a service is not ready is in the

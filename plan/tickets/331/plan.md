@@ -833,6 +833,107 @@ If (1) shows that a cancelled stream's requests already in flight on the gRPC th
 enqueued after the drain has finished, D2 also needs a handler-side refusal. Record it as a
 departure.
 
+## Implementation notes
+
+Departures from the plan as merged, made during implementation. None changes a decision.
+
+- **Seam names.** Task 5's `schemaWatchSource()` is `GrpcServerBase.startSchemaWatch(Consumer<String>)`,
+  which returns the started watch (or null); the test overrides it. Task 3's `Supplier<MarkerState>`
+  is `SchemaWatch.MarkerSource`, a functional interface whose `read()` throws `DpException`, so the
+  production source is `SchemaVersionMarker.read()` on the watch view unchanged.
+- **Three more test seams** the plan's tests needed: `GrpcServerBase.terminationTimeoutMillis()`
+  (the "shortened wait through the test seam" of Task 7), `GrpcServerBase.beforeSchemaWatchStart()`
+  (a no-op hook between `READY` and the watch start, so the test can make a stop win that race),
+  and `SchemaMigrationRunner.applyMigrationsOnStartup()` (the configuration is read once per JVM,
+  so the wait-only tests could not otherwise disable migrations).
+- **Marker signatures.** `claimForMigration()` and `takeOverClaim()` take the target as a parameter
+  after the observed version / sequence. The filter's condition is `SchemaVersionMarker.mayBeHeldBy()`,
+  with an overload over a read `MarkerState` that the waiter uses for its own test (D5).
+- **`migrateOrWait()` also refuses inside the loop** the two unclaimed states D4 refuses at entry
+  (`applyingVersion` above the target; at the target with `applyingVersion` at or below it), since
+  a release can produce them while a process waits. In wait-only mode an unclaimed marker below the
+  target, which only a rewind produces, gets the `runSchemaMigrationsOnStartup` refusal.
+- **The quiet period is skipped when there is nothing to apply**, and sets `InitializationStatus`
+  to `MIGRATING` at the first pending version.
+- **D7's premise that `finiService_()` closes the client is not so**: `MongoClientBase.fini()`
+  closes nothing. Stopping the watch first is kept; it costs nothing and does not depend on that.
+- **`stop()` from the watch thread** marks the watch stopped and returns, rather than doing nothing,
+  so that a tick in progress does not reschedule.
+
+## Task 9 results
+
+Measured 2026-11-30 with the shaded jar built from this branch, JDK 21, against a throwaway
+`mongo:8.0` (standalone), with an ingestion service and a producer sending one single-sample
+request every 100 ms over `ingestDataBidiStream` (scenarios 3 and 4 used the query and annotation
+services; their setup is given there).
+
+1. **Leave on a claim.** A newer-build claim (`claimTargetVersion: 6`) written with `mongosh` 4 s
+   into the stream. The watch saw it 2.9 s later (one interval); the producer's stream ended
+   `CANCELLED` (`RST_STREAM ... CANCEL`) at the same moment; the process exited **4** 1.06 s after
+   the claim was seen. 64 requests sent, 64 acknowledged, **all 64 persisted**; none lost, and the
+   process exited, so no thread was left in `enqueueJob`. The restart waited `NOT_SERVING`
+   (`liveness` `SERVING`), logged that it would not take the newer build's claim over, and served
+   within a second of the claim being released at version 5.
+2. **Resend after the restart.** Resending four requests the drain had persisted: each got an
+   ordinary **`ACK`** (ingestion acknowledges on enqueue), and the duplicate key (`E11000` on
+   `buckets._id`) appears only in the service log and the request status. A producer does not see
+   it on the stream. Finding 8 holds; the out-of-scope item stands.
+3. **A slow `querySamplesStream` and an HDF5 export, then a claim.** Query and annotation
+   services over 30,000 buckets (100 PVs, 300 s at 1 kHz). The stream's reader took one ~3 MB
+   message a second; the export, a 300 s dataset of all 100 PVs, takes 19.7 s uninterrupted. A
+   claim written 4 s in was seen 1.6 s later by both services.
+   - **Query**: the stream's dispatcher was parked on the outbound gate; the cancel freed it at
+     once (`dp.outcome` `abandoned`, logged as a slow query). The client got one message already
+     buffered, then `CANCELLED`, 2.0 s after the leave. **The drain took 0.11 s**; exit **4**.
+   - **Annotation**: the export's caller got **`CANCELLED` within 3 ms of the leave** and no file
+     path. The job is not cancellable and ran on: `fini()`'s first 10 s wait timed out, the
+     interrupt ended it as a `MongoInterruptedException` on its next `getMore`, and its error
+     response, sent to a server already terminated, threw `RejectedExecutionException`, which the
+     worker caught and logged as a dropped job. **The drain took 10.75 s**; exit **4**.
+   - **The interrupted export leaves a truncated `.h5` file** at its final path (479 MB of
+     571 MB). Pre-existing: any stop that interrupts an export does the same, and so does (4).
+     Not a #331 change; it belongs to the export path.
+4. **A `SIGTERM` during the annotation's drain of (3).** Two findings, one fixed here.
+   - **The HDF5 library fails an export at the signal.** With the `SIGTERM` 3 s into the drain
+     the job failed at once with `H5G_loc(): invalid file ID`: the native library's open file was
+     invalidated as shutdown began (mechanism not identified; nothing in the jar registers a Java
+     hook). The drain then finished, the hook went on, and the exit was **143** 0.6 s after the
+     signal. Measured on macOS only.
+   - To hold the drain longer than the signal, the Mongo container was paused right after the
+     leave, so the job sat in a socket read. The `SIGTERM` came 3 s later; the hook waited on the
+     drain latch until `fini()`'s two 10 s waits ran out, and the process exited **143**,
+     **17.3 s after the signal**. The hook waited for the drain, as D2 requires.
+   - **Telemetry did not shut down after the drain: departure, fixed.** The Prometheus endpoint
+     stopped answering **0.17 s after the signal**, with the drain running 17 s more. The cause is
+     the OpenTelemetry SDK's own JVM shutdown hook, which `DpTelemetry` left enabled since #212 as
+     "harmless alongside" `stopServer()`; the JVM runs every hook at once, so it closed the
+     provider at the signal, on every `SIGTERM`, not only a leave. `DpTelemetry.init()` now calls
+     `disableShutdownHook()`, and `DpTelemetryPrometheusTest.testTelemetryIsShutDownOnlyByTheServerStop`
+     (a child JVM scraping from a hook) failed before the change and passes after. Re-measured
+     with the fix: the endpoint answered until 0.4 s before the exit, after the drain.
+5. **`SIGTERM` with a producer still streaming.** Exit **143** after **30.6 s**: the stream ended
+   `CANCELLED` at 30.0 s, after the termination wait. 316 sent, 316 acknowledged, **all 316
+   persisted**; before #331 the one queued request was lost on every stop. One departure in what an
+   operator sees: the "calls still open ... cancelling them" `warn` and the handler's "fini
+   completed" lines are **not in the log**, because Log4j's own shutdown hook stops logging when a
+   `SIGTERM` arrives. Only the hook's `System.err` lines survive. The behavior is as designed; the
+   log line cannot be relied on.
+6. **A stale newer-build claim, then the manual clear.** A claim with `claimTargetVersion: 6`,
+   `applyingVersion: 6` and a heartbeat that never moved. After 80 s (past the 60 s staleness) the
+   service of target 5 had not taken it over (`takeoverCount` 0, token unchanged) and had logged
+   that the claim targets version 6. After the manual clear, which leaves `applyingVersion`, it
+   refused at once with "schema migration version 6, newer than this service supports (5), was
+   started on this database and not completed" and exited **1**.
+7. **A paused server.** `docker pause` on the container: each watch read failed with the driver's
+   client-side "Operation exceeded the timeout limit"; one `warn` with its trace, the service did
+   not leave, and `dp_schema_watch_read_age_seconds` went from 0.05 to 20.1 over 20 s. A `SIGTERM`
+   while paused exited 143 in **1.6 s**: the stop did not wait on the watch past its bound.
+8. The full `SIGTERM` time of (5) was 30.6 s with the drain finding an empty queue, inside the 90 s
+   recommendation; the 56 s figure is the bound when `fini()`'s waits are used in full.
+
+No departure changes D2: no request was enqueued after the drain finished. The one departure,
+(4)'s telemetry order, was a pre-existing defect in `DpTelemetry`, fixed in this PR.
+
 ## Out of scope
 
 - A standalone migration entry point (Kubernetes Job or Helm hook), as in #293's out-of-scope list.

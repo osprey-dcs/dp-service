@@ -23,6 +23,9 @@ import static org.junit.Assert.assertTrue;
  */
 public class ClaimHeartbeatTest {
 
+    // the schema version these claims migrate to (#331)
+    private static final int CLAIM_TARGET = 5;
+
     private static final long INTERVAL_MILLIS = 20L;
 
     private LeaseTestSupport.TestClient testClient;
@@ -38,7 +41,7 @@ public class ClaimHeartbeatTest {
         markerCollection = SchemaVersionMarker.collection(database);
         markerCollection.deleteMany(new Document());
         SchemaVersionMarker.createUnmanagedMarker(database);
-        claim = SchemaVersionMarker.claimForMigration(database, 0, "holder");
+        claim = SchemaVersionMarker.claimForMigration(database, 0, CLAIM_TARGET, "holder");
         assertNotNull(claim);
     }
 
@@ -116,7 +119,7 @@ public class ClaimHeartbeatTest {
             Claim taken = null;
             while (taken == null) {
                 taken = SchemaVersionMarker.takeOverClaim(
-                        database, claim.token(), sequence(), "new-holder",
+                        database, claim.token(), sequence(), CLAIM_TARGET, "new-holder",
                         SchemaMigrationRunner.MAX_TAKEOVERS_PER_VERSION);
             }
 

@@ -29,6 +29,25 @@ import com.ospreydcs.dp.service.common.exception.DpException;
  * ({@code $max}). A read-then-write filtered on {@code _id} alone overwrites whatever a save path
  * stored in between, with no error. State why the implementation meets this in its class Javadoc.
  *
+ * <p><b>From v6 on, an implementation must also answer two questions about the previous build
+ * in its class Javadoc (issue #331, D8)</b>, and the release note that ships it repeats both
+ * answers:
+ * <ul>
+ *   <li><b>What a write from the previous build does if it lands mid-migration.</b> Services that
+ *       see the claim leave within the claim's quiet period, but a slow, partitioned or older
+ *       process, or a handler drain, can still write during the migration. Tolerate it (filter on
+ *       the state read, or make the write monotone, as above), or name it as the reason the
+ *       release note must insist that every service is stopped first.</li>
+ *   <li><b>Whether the previous build may serve this migration's partly applied state.</b> An
+ *       operator rolling back a failed upgrade reads this before removing
+ *       {@code applyingVersion} from the marker by hand; without the removal the previous build
+ *       refuses to start. An additive migration (a collection seeded, a field the previous build
+ *       ignores) can say yes; one that rewrites or removes what the previous build reads says
+ *       no. Silence means no.</li>
+ * </ul>
+ * v1–v5 do not answer them: their previous build is 1.16.0 or earlier, which never reads
+ * {@code applyingVersion}, so no answer would guide a decision.
+ *
  * <p><b>Every operation must carry {@link MigrationContext#operationComment()}</b>, on every driver
  * call that accepts a comment. That is how a process about to take over sees that an operation of
  * a previous holder is still running on the server (a killed client's operation runs to

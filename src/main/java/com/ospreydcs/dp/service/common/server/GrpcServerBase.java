@@ -5,8 +5,11 @@ import com.ospreydcs.dp.service.common.grpc.GrpcHealthService;
 import com.ospreydcs.dp.service.common.grpc.GrpcHealthService.ServingStatus;
 import com.ospreydcs.dp.service.common.grpc.ReadinessGate;
 import com.ospreydcs.dp.service.common.handler.QueueHandlerBase;
+import com.ospreydcs.dp.service.common.mongo.migration.SchemaMigrationRunner;
+import com.ospreydcs.dp.service.common.mongo.migration.SchemaWatch;
 import com.ospreydcs.dp.service.common.telemetry.DpMetrics;
 import com.ospreydcs.dp.service.common.telemetry.DpTelemetry;
+import com.mongodb.client.MongoDatabase;
 import io.grpc.BindableService;
 import io.grpc.Grpc;
 import io.grpc.InsecureServerCredentials;
@@ -20,7 +23,9 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * Base of every dp gRPC server: binds the port, serves the gRPC health service, and initializes
@@ -47,15 +52,29 @@ import java.util.concurrent.TimeUnit;
  *       {@code System.exit()} runs the hook and {@link #run()} reads this field to choose the
  *       exit status.</li>
  *   <li>{@code INITIALIZING} or {@code READY} → {@code STOPPING}: {@link #stopServer()}.</li>
+ *   <li>{@code READY} → {@code SCHEMA_CHANGED}: the schema watch, through
+ *       {@link #leaveService(String)}, when the database schema is being migrated or no longer
+ *       matches this build (issue #331). <b>Terminal, like {@code FAILED}</b>: {@link #run()}
+ *       reads it to drain the handler and exit with {@link #EXIT_STATUS_SCHEMA_CHANGED}, and
+ *       {@link #stopServer()}, {@link #blockUntilShutdown()} and the shutdown hook leave it
+ *       alone.</li>
  * </ul>
  * {@link #finiService_()} is called by the thread that stops the server only when it found
  * {@code READY}. While {@code INITIALIZING}, the handler is half built and belongs to the init
- * thread, which cleans up after itself if it finishes into {@code STOPPING}.
+ * thread, which cleans up after itself if it finishes into {@code STOPPING}. In
+ * {@code SCHEMA_CHANGED} it is {@link #run()}'s, and a stop waits for that drain.
+ *
+ * <p><b>Leaving service is an exit (issue #331).</b> A process that leaves closes the gate, sets
+ * health {@code NOT_SERVING}, cancels every open call (an ingestion stream never ends by itself),
+ * drains its handler, and exits with status 4. Its restart goes through the startup check, which
+ * waits while a migration runs and decides whether this build may serve again. Staying up
+ * {@code NOT_SERVING} and reopening would need a second copy of that check here, and after a
+ * migration to a newer version would be alive and {@code NOT_SERVING} for ever.
  */
 public abstract class GrpcServerBase {
 
     /** Where the process is; see the class comment for the transitions. */
-    protected enum Lifecycle { NEW, INITIALIZING, READY, FAILED, STOPPING }
+    protected enum Lifecycle { NEW, INITIALIZING, READY, FAILED, STOPPING, SCHEMA_CHANGED }
 
     /**
      * The health service name that is {@code SERVING} from the bind until the server stops.
@@ -73,8 +92,18 @@ public abstract class GrpcServerBase {
     /** Exit status after a fatal error, the one {@code -XX:+ExitOnOutOfMemoryError} uses. */
     public static final int EXIT_STATUS_FATAL_ERROR = 3;
 
+    /**
+     * Exit status of a process that left service because the database schema was being migrated
+     * or had changed under it (issue #331). A leave cut short by a {@code SIGTERM} exits with the
+     * signal's status instead (143): the signal handler holds the JVM's shutdown lock while the
+     * hooks run, so the exit called after the drain blocks until the JVM halts.
+     */
+    public static final int EXIT_STATUS_SCHEMA_CHANGED = 4;
+
     // constants
     private static final int TIMEOUT_TERMINATION_SECS = 30;
+    // After the termination wait, how long cancelled calls get to end (issue #331).
+    private static final int TIMEOUT_CANCEL_SECS = 5;
     private static final String CFG_KEY_INCOMING_MESSAGE_SIZE_LIMIT_BYTES = "GrpcServer.incomingMessageSizeLimitBytes";
     private static final int DEFAULT_INCOMING_MESSAGE_SIZE_LIMIT_BYTES = 4_096_000;
     private static final String CFG_KEY_SERVER_KEEP_ALIVE_TIME_SECONDS = "GrpcServer.keepAliveTimeSeconds";
@@ -106,6 +135,13 @@ public abstract class GrpcServerBase {
     private final List<AutoCloseable> gauges = new ArrayList<>(); // guarded by itself
 
     private volatile Thread initThread;
+
+    // The schema watch (issue #331). Started and published under lifecycleLock only while READY,
+    // taken and nulled under it by stopServer(), so a stop racing the start leaves none running.
+    private volatile SchemaWatch schemaWatch; // written under lifecycleLock
+    // Counted down by run() once the handler has drained after a leave; a stop in SCHEMA_CHANGED
+    // waits on it, so that a SIGTERM arriving during the drain does not cut it short.
+    private CountDownLatch drainComplete; // guarded by lifecycleLock
 
     public GrpcServerBase(BindableService serviceImpl) {
         this.serviceImpl = serviceImpl;
@@ -187,10 +223,44 @@ public abstract class GrpcServerBase {
     public void run() throws IOException, InterruptedException {
         start();
         blockUntilShutdown();
-        if (getLifecycle() == Lifecycle.FAILED) {
+        final Lifecycle lifecycleNow = getLifecycle();
+        if (lifecycleNow == Lifecycle.FAILED) {
             closeGauges();
             DpTelemetry.shutdown();
             exitProcess(EXIT_STATUS_INIT_FAILED);
+        } else if (lifecycleNow == Lifecycle.SCHEMA_CHANGED) {
+            drainAfterLeaving();
+            closeGauges();
+            DpTelemetry.shutdown();
+            exitProcess(EXIT_STATUS_SCHEMA_CHANGED);
+        }
+    }
+
+    /**
+     * Drains the handler after the service left, then releases any stop waiting for that. The
+     * latch is counted down in a {@code finally}, so that a drain that throws cannot hold a
+     * {@code SIGTERM}'s hook until its timeout.
+     */
+    private void drainAfterLeaving() {
+        final CountDownLatch latch;
+        synchronized (lifecycleLock) {
+            latch = drainComplete;
+        }
+        try {
+            finiService_();
+        } catch (Throwable throwable) {
+            if (QueueHandlerBase.isFatal(throwable)) {
+                haltProcess(EXIT_STATUS_FATAL_ERROR);
+            }
+            try {
+                LOGGER.error("error draining the service after leaving: {}", throwable, throwable);
+            } catch (Throwable reportingFailure) {
+                // the exit that follows is what matters
+            }
+        } finally {
+            if (latch != null) {
+                latch.countDown();
+            }
         }
     }
 
@@ -322,6 +392,9 @@ public abstract class GrpcServerBase {
         boolean ready = false;
         Throwable failure = null;
         try {
+            // Before initService_(), whose startup check registers the database it verified: a
+            // registration left by an earlier server in this JVM must not be watched (#331).
+            SchemaWatch.clear();
             initialized = initService_();
             ready = initialized && becomeReady();
         } catch (Throwable throwable) {
@@ -339,6 +412,23 @@ public abstract class GrpcServerBase {
             } catch (Throwable throwable) {
                 if (QueueHandlerBase.isFatal(throwable)) {
                     haltProcess(EXIT_STATUS_FATAL_ERROR);
+                }
+            }
+            // Also outside that try, and under its own catch: a watch that fails to start is
+            // logged and the server serves unwatched, which is the behavior before #331.
+            try {
+                beforeSchemaWatchStart();
+                startWatch();
+            } catch (Throwable throwable) {
+                if (QueueHandlerBase.isFatal(throwable)) {
+                    haltProcess(EXIT_STATUS_FATAL_ERROR);
+                }
+                try {
+                    LOGGER.error(
+                            "the schema watch could not be started; the service serves without "
+                                    + "it: {}", throwable, throwable);
+                } catch (Throwable reportingFailure) {
+                    // nothing more can be reported
                 }
             }
             return;
@@ -405,6 +495,103 @@ public abstract class GrpcServerBase {
     }
 
     /**
+     * Starts the schema watch and publishes it, under the lifecycle lock and only while
+     * {@code READY}, so that a {@link #stopServer()} that ran first leaves no watch behind it
+     * reading through a client that is being finalized.
+     */
+    private void startWatch() {
+        synchronized (lifecycleLock) {
+            if (lifecycle != Lifecycle.READY) {
+                return;
+            }
+            final SchemaWatch watch = startSchemaWatch(this::leaveService);
+            schemaWatch = watch;
+            if (watch != null) {
+                LOGGER.info(
+                        "watching the schema version marker every {} ms",
+                        SchemaWatch.SCHEMA_WATCH_INTERVAL_MILLIS);
+            }
+        }
+    }
+
+    /**
+     * Called on the init thread after the server became ready and before the schema watch is
+     * started. A no-op; the test overrides it to run a stop in exactly that gap.
+     */
+    protected void beforeSchemaWatchStart() {
+    }
+
+    /**
+     * Starts the schema watch on the database the startup check registered, or returns null if
+     * none was (a service with no Mongo client). Overridable for the test only, which supplies a
+     * watch reading a fake marker; production code must not override it.
+     *
+     * @param onLeave the call to make, on the watch thread, when the watch decides to leave
+     */
+    protected SchemaWatch startSchemaWatch(Consumer<String> onLeave) {
+        final MongoDatabase database = SchemaWatch.verifiedDatabase();
+        if (database == null) {
+            return null;
+        }
+        return SchemaWatch.start(
+                getServiceName_(), database, SchemaMigrationRunner.SCHEMA_VERSION, onLeave);
+    }
+
+    /**
+     * Takes the service out of service because the database schema is being migrated or no
+     * longer matches this build (issue #331). Called on the schema watch thread, which has
+     * already stopped scheduling reads.
+     *
+     * <p>From {@code READY} only; a server already stopping is on its way down. It moves to
+     * {@code SCHEMA_CHANGED}, closes the gate, sets every health name {@code NOT_SERVING} and
+     * completes every health {@code Watch}, then cancels every open call with
+     * {@code shutdownNow()}, which releases {@link #run()} to drain and exit. Health goes first
+     * only so that a probe arriving during the drain reads {@code NOT_SERVING}; there is no pause
+     * for a load balancer. {@code shutdownNow()}, not {@code shutdown()}: the latter waits for
+     * open calls, and an ingestion stream never ends by itself.
+     *
+     * <p>The same shape as {@link #failInitialization()}: the reporting is under its own catch and
+     * the shutdown, which is what the exit depends on, is in a {@code finally}.
+     */
+    void leaveService(String reason) {
+        final Server toShutDown;
+        synchronized (lifecycleLock) {
+            if (lifecycle != Lifecycle.READY) {
+                return;
+            }
+            lifecycle = Lifecycle.SCHEMA_CHANGED;
+            drainComplete = new CountDownLatch(1);
+            toShutDown = server;
+        }
+        try {
+            InitializationStatus.setSchemaChanged();
+            gate.close();
+            final GrpcHealthService health = healthService;
+            if (health != null) {
+                health.enterTerminalState();
+            }
+            LOGGER.error(
+                    "leaving service: {}. Open calls are cancelled, the handler drains, and the "
+                            + "process exits with status {}; restarted, it waits for the "
+                            + "migration and serves again only if the schema matches this build.",
+                    reason, EXIT_STATUS_SCHEMA_CHANGED);
+        } catch (Throwable throwable) {
+            if (QueueHandlerBase.isFatal(throwable)) {
+                haltProcess(EXIT_STATUS_FATAL_ERROR);
+            }
+            // A step above may not have run (the gate or health left part-way): say so if the
+            // log can. The shutdown below is what matters, so a throw here is dropped.
+            try {
+                LOGGER.error("leaving service ({}) did not complete every step", reason, throwable);
+            } catch (Throwable ignored) {
+                // nothing more can be reported
+            }
+        } finally {
+            toShutDown.shutdownNow();
+        }
+    }
+
+    /**
      * Moves to {@code FAILED} and stops the server, which is what releases {@link #run()}. If the
      * server is already stopping the JVM is on its way down: the state stays {@code STOPPING},
      * and nothing here may call {@code System.exit()}, which blocks for ever when called during
@@ -436,29 +623,66 @@ public abstract class GrpcServerBase {
      * is half built and belongs to the init thread, so {@link #finiService_()} is not called here.
      * The JVM halts when the hooks finish, whatever the init thread is doing, and a migration it
      * was running is left to the lease.
+     *
+     * <p>The schema watch is stopped first, before the client it reads through is finalized. In
+     * {@code SCHEMA_CHANGED} the state is left alone and {@link #finiService_()} is not called:
+     * {@link #run()} is draining, and this waits for that drain before closing telemetry, so that
+     * a {@code SIGTERM} arriving mid-drain neither cuts it short (the JVM halts when the hooks
+     * return) nor sends its measurements into a closed provider (issue #331).
+     *
+     * <p><b>Calls still open after the termination wait are cancelled</b> (issue #331). An
+     * ingestion stream never ends by itself, and while its producer streams the handler's queue
+     * never empties, so the drain that follows could not finish its work before
+     * {@code QueueHandlerBase.fini()} interrupted it.
      */
     protected void stopServer() throws InterruptedException {
 
         final Lifecycle found;
+        final SchemaWatch watch;
+        final CountDownLatch drain;
         synchronized (lifecycleLock) {
             found = lifecycle;
             if (found == Lifecycle.INITIALIZING || found == Lifecycle.READY) {
                 lifecycle = Lifecycle.STOPPING;
             }
+            watch = schemaWatch;
+            schemaWatch = null;
+            drain = drainComplete;
         }
 
         // First, so that a draining process leaves the load balancer's endpoints while it still
         // has a handler to drain into. This sets every name NOT_SERVING, "liveness" included; a
         // stopping process has no use for a liveness probe. It also completes every health Watch,
-        // which would otherwise hold the shutdown below for its whole timeout.
+        // which would otherwise hold the shutdown below for its whole timeout. Ahead of the
+        // watch's stop, which can wait up to SCHEMA_WATCH_STOP_WAIT_MILLIS for a read in
+        // progress: health would read SERVING for that long after the signal.
         final GrpcHealthService health = healthService;
         if (health != null) {
             health.enterTerminalState();
         }
 
+        // After releasing the lock: stop() waits for a read in progress, and a leave result from
+        // that read takes the lock in leaveService(), where it finds STOPPING and does nothing.
+        if (watch != null) {
+            watch.stop();
+        }
+
         final Server toStop = server;
         if (toStop != null) {
-            toStop.shutdown().awaitTermination(TIMEOUT_TERMINATION_SECS, TimeUnit.SECONDS);
+            final boolean terminated = toStop.shutdown()
+                    .awaitTermination(terminationTimeoutMillis(), TimeUnit.MILLISECONDS);
+            if (!terminated) {
+                LOGGER.warn(
+                        "calls still open {} ms after the server began stopping; cancelling them "
+                                + "so that the handler can drain",
+                        terminationTimeoutMillis());
+                toStop.shutdownNow();
+                if (!toStop.awaitTermination(TIMEOUT_CANCEL_SECS, TimeUnit.SECONDS)) {
+                    LOGGER.warn(
+                            "the server had not terminated {} s after its calls were cancelled",
+                            TIMEOUT_CANCEL_SECS);
+                }
+            }
         }
 
         // Drain the handler before shutting telemetry down. The gRPC server terminating is NOT
@@ -471,10 +695,24 @@ public abstract class GrpcServerBase {
         // own (#293), so it stops after the server has drained, not beside it.
         if (found == Lifecycle.READY) {
             finiService_();
+        } else if (found == Lifecycle.SCHEMA_CHANGED && drain != null) {
+            if (!drain.await(TIMEOUT_TERMINATION_SECS, TimeUnit.SECONDS)) {
+                LOGGER.warn(
+                        "the drain after leaving service had not finished {} s into the stop",
+                        TIMEOUT_TERMINATION_SECS);
+            }
         }
 
         closeGauges();
         DpTelemetry.shutdown();
+    }
+
+    /**
+     * How long a stop waits for open calls before cancelling them. Overridable for the test only,
+     * so that the cancellation can be observed without a 30 s wait.
+     */
+    protected long terminationTimeoutMillis() {
+        return TimeUnit.SECONDS.toMillis(TIMEOUT_TERMINATION_SECS);
     }
 
     /**
@@ -483,7 +721,8 @@ public abstract class GrpcServerBase {
      * <p>Returns when the server has terminated: after {@link #stopServer()}, or after a failed
      * initialization shut it down. {@code finiService_()} is called by {@code stopServer()}, so
      * that the handler drain happens before telemetry shuts down; it is called here only for a
-     * server that terminated while {@code READY} without {@code stopServer()} having run.
+     * server that terminated while {@code READY} without {@code stopServer()} having run. Not in
+     * {@code SCHEMA_CHANGED}, where {@link #run()} drains.
      */
     protected void blockUntilShutdown() throws InterruptedException {
         final Server toAwait = server;
@@ -531,6 +770,16 @@ public abstract class GrpcServerBase {
         return initThread;
     }
 
+    /** The health service, or null before {@link #start()}; for the test. */
+    GrpcHealthService getHealthService() {
+        return healthService;
+    }
+
+    /** The running schema watch, or null; for the test. */
+    SchemaWatch getSchemaWatch() {
+        return schemaWatch;
+    }
+
     /** True once the gate is open. */
     protected boolean isGateOpen() {
         return gate.isOpen();
@@ -555,6 +804,10 @@ public abstract class GrpcServerBase {
                             == InitializationStatus.Phase.MIGRATING));
             gauges.add(DpMetrics.registerSchemaMigrationTakeoverEnabled(
                     serviceName, () -> InitializationStatus.current().takeoverEnabled()));
+            gauges.add(DpMetrics.registerSchemaWatchReadAge(serviceName, () -> {
+                final SchemaWatch watch = schemaWatch;
+                return watch == null ? null : watch.readAgeSeconds();
+            }));
         }
     }
 

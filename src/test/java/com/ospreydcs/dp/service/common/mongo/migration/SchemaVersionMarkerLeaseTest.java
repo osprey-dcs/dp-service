@@ -35,6 +35,9 @@ import static org.junit.Assert.fail;
  */
 public class SchemaVersionMarkerLeaseTest {
 
+    // the schema version these claims and takeovers migrate to (#331); above every version the tests record
+    private static final int CLAIM_TARGET = 5;
+
     private static final int CAP = SchemaMigrationRunner.MAX_TAKEOVERS_PER_VERSION;
 
     private LeaseTestSupport.TestClient testClient;
@@ -58,7 +61,7 @@ public class SchemaVersionMarkerLeaseTest {
     }
 
     private Claim claim(String host) throws DpException {
-        final Claim claim = SchemaVersionMarker.claimForMigration(database, 0, host);
+        final Claim claim = SchemaVersionMarker.claimForMigration(database, 0, CLAIM_TARGET, host);
         assertNotNull(claim);
         return claim;
     }
@@ -177,7 +180,7 @@ public class SchemaVersionMarkerLeaseTest {
         SchemaVersionMarker.recordApplied(database, old, 1, "first");
 
         final Claim taken =
-                SchemaVersionMarker.takeOverClaim(database, old.token(), 1L, "new-holder", CAP);
+                SchemaVersionMarker.takeOverClaim(database, old.token(), 1L, CLAIM_TARGET, "new-holder", CAP);
 
         assertNotNull(taken);
         assertNotEquals(old.token(), taken.token());
@@ -201,7 +204,7 @@ public class SchemaVersionMarkerLeaseTest {
 
         assertNull(
                 "a holder whose heartbeat moved is alive and must keep its claim",
-                SchemaVersionMarker.takeOverClaim(database, holder.token(), 0L, "waiter", CAP));
+                SchemaVersionMarker.takeOverClaim(database, holder.token(), 0L, CLAIM_TARGET, "waiter", CAP));
         assertEquals(holder.token(), SchemaVersionMarker.read(database).claimToken());
     }
 
@@ -213,7 +216,7 @@ public class SchemaVersionMarkerLeaseTest {
 
         assertNull(
                 "a migration that failed would fail again; its claim waits for an operator",
-                SchemaVersionMarker.takeOverClaim(database, holder.token(), 0L, "waiter", CAP));
+                SchemaVersionMarker.takeOverClaim(database, holder.token(), 0L, CLAIM_TARGET, "waiter", CAP));
         assertEquals(holder.token(), SchemaVersionMarker.read(database).claimToken());
     }
 
@@ -223,20 +226,20 @@ public class SchemaVersionMarkerLeaseTest {
         Claim current = claim("holder-0");
         for (int i = 1; i <= CAP; i++) {
             current = SchemaVersionMarker.takeOverClaim(
-                    database, current.token(), 0L, "holder-" + i, CAP);
+                    database, current.token(), 0L, CLAIM_TARGET, "holder-" + i, CAP);
             assertNotNull("takeover " + i + " is within the cap", current);
         }
         assertEquals(CAP, SchemaVersionMarker.read(database).takeoverCount());
 
         assertNull(
                 "without the cap a migration that kills its own process is retried forever",
-                SchemaVersionMarker.takeOverClaim(database, current.token(), 0L, "one-more", CAP));
+                SchemaVersionMarker.takeOverClaim(database, current.token(), 0L, CLAIM_TARGET, "one-more", CAP));
 
         // an advanced version is progress: the cap is per version
         SchemaVersionMarker.recordApplied(database, current, 1, "progress");
         assertEquals(0, SchemaVersionMarker.read(database).takeoverCount());
         assertNotNull(
-                SchemaVersionMarker.takeOverClaim(database, current.token(), 0L, "after", CAP));
+                SchemaVersionMarker.takeOverClaim(database, current.token(), 0L, CLAIM_TARGET, "after", CAP));
     }
 
     @Test
@@ -251,7 +254,7 @@ public class SchemaVersionMarkerLeaseTest {
             for (int i = 0; i < waiters; i++) {
                 final String host = "waiter-" + i;
                 attempts.add(executor.submit((Callable<Claim>) () ->
-                        SchemaVersionMarker.takeOverClaim(database, dead.token(), 0L, host, CAP)));
+                        SchemaVersionMarker.takeOverClaim(database, dead.token(), 0L, CLAIM_TARGET, host, CAP)));
             }
             int won = 0;
             for (Future<Claim> attempt : attempts) {
@@ -279,7 +282,7 @@ public class SchemaVersionMarkerLeaseTest {
 
             final Claim displaced = claim("stalled-holder");
             assertNotNull(SchemaVersionMarker.takeOverClaim(
-                    database, displaced.token(), 0L, "new-holder", CAP));
+                    database, displaced.token(), 0L, CLAIM_TARGET, "new-holder", CAP));
             final Document before = LeaseTestSupport.rawMarker(database);
 
             try {

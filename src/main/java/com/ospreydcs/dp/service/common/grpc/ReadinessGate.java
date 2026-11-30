@@ -23,7 +23,10 @@ import java.util.function.Supplier;
  * response builder.
  *
  * <p>The health service is added to the server unwrapped; it must answer while this is closed.
- * The gate opens once and stays installed for the life of the process.
+ * The gate stays installed for the life of the process. It opens once, when the service has
+ * initialized, and closes at most once, when the service leaves because the database schema is
+ * being migrated or has changed under it (issue #331). It never reopens: a process that has left
+ * exits, and its restart goes through the startup check.
  */
 public final class ReadinessGate implements ServerInterceptor {
 
@@ -42,6 +45,15 @@ public final class ReadinessGate implements ServerInterceptor {
 
     public void open() {
         open = true;
+    }
+
+    /**
+     * Refuses every call from now on, with the description supplier's reason. Called when the
+     * service leaves (issue #331). A call already past the gate is not affected; the server
+     * shutdown that follows cancels it.
+     */
+    public void close() {
+        open = false;
     }
 
     public boolean isOpen() {

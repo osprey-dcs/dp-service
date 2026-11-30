@@ -25,6 +25,9 @@ import static org.junit.Assert.fail;
  */
 public class SchemaVersionMarkerTest {
 
+    // the schema version these claims migrate to (#331); above every version the tests record
+    private static final int CLAIM_TARGET = 5;
+
     private MarkerTestClient testClient;
     private MongoDatabase database;
     private MongoCollection<Document> markerCollection;
@@ -87,11 +90,11 @@ public class SchemaVersionMarkerTest {
 
         assertNotNull(
                 SchemaVersionMarker.claimForMigration(
-                        database, SchemaVersionMarker.VERSION_UNMANAGED, "first-process"));
+                        database, SchemaVersionMarker.VERSION_UNMANAGED, CLAIM_TARGET, "first-process"));
         assertNull(
                 "exactly one process may hold the claim, or two migrations run concurrently",
                 SchemaVersionMarker.claimForMigration(
-                        database, SchemaVersionMarker.VERSION_UNMANAGED, "second-process"));
+                        database, SchemaVersionMarker.VERSION_UNMANAGED, CLAIM_TARGET, "second-process"));
 
         final SchemaVersionMarker.MarkerState state = SchemaVersionMarker.read(database);
         assertTrue(state.migrating());
@@ -109,7 +112,7 @@ public class SchemaVersionMarkerTest {
         assertNull(
                 "a claim built on a version another process has already advanced past must fail, "
                         + "or the claimant would re-run migrations already applied",
-                SchemaVersionMarker.claimForMigration(database, 1, "stale-process"));
+                SchemaVersionMarker.claimForMigration(database, 1, CLAIM_TARGET, "stale-process"));
     }
 
     @Test
@@ -117,7 +120,7 @@ public class SchemaVersionMarkerTest {
 
         SchemaVersionMarker.createUnmanagedMarker(database);
         final SchemaVersionMarker.Claim claim = SchemaVersionMarker.claimForMigration(
-                database, SchemaVersionMarker.VERSION_UNMANAGED, "first-process");
+                database, SchemaVersionMarker.VERSION_UNMANAGED, CLAIM_TARGET, "first-process");
         assertNotNull(claim);
 
         SchemaVersionMarker.releaseClaim(database, claim);
@@ -126,7 +129,7 @@ public class SchemaVersionMarkerTest {
         assertFalse(state.migrating());
 
         assertNotNull(SchemaVersionMarker.claimForMigration(
-                database, SchemaVersionMarker.VERSION_UNMANAGED, "second-process"));
+                database, SchemaVersionMarker.VERSION_UNMANAGED, CLAIM_TARGET, "second-process"));
     }
 
     @Test
@@ -135,7 +138,7 @@ public class SchemaVersionMarkerTest {
         SchemaVersionMarker.createUnmanagedMarker(database);
 
         final SchemaVersionMarker.Claim claim = SchemaVersionMarker.claimForMigration(
-                database, SchemaVersionMarker.VERSION_UNMANAGED, "host");
+                database, SchemaVersionMarker.VERSION_UNMANAGED, CLAIM_TARGET, "host");
         SchemaVersionMarker.recordApplied(database, claim, 1, "first change");
         SchemaVersionMarker.recordApplied(database, claim, 2, "second change");
 
@@ -169,7 +172,7 @@ public class SchemaVersionMarkerTest {
 
         SchemaVersionMarker.createUnmanagedMarker(database);
         final SchemaVersionMarker.Claim claim =
-                SchemaVersionMarker.claimForMigration(database, 0, "host");
+                SchemaVersionMarker.claimForMigration(database, 0, CLAIM_TARGET, "host");
         assertNotNull(claim);
         markerCollection.deleteMany(new Document());
 

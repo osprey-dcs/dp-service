@@ -79,6 +79,26 @@ log. A fatal JVM error during initialization exits with status 3 (see
 [out-of-memory behavior](#out-of-memory-behavior)). Run the services under a supervisor that
 restarts on a non-zero exit.
 
+### exit statuses
+
+| Status | Meaning |
+|---|---|
+| 1 | Initialization failed, including a schema the service refuses ([runbook](runbooks/schema-migration.md#startup-failures-and-what-to-do)). |
+| 3 | A fatal JVM error, usually out of memory ([out-of-memory behavior](#out-of-memory-behavior)). |
+| 4 | The service was serving and left because the database schema is being migrated or no longer matches its build ([#331](https://github.com/osprey-dcs/dp-service/issues/331); [runbook](runbooks/schema-migration.md#what-a-running-service-does-when-a-migration-starts)). |
+| 143 | Stopped by `SIGTERM`, including a stop that arrived while a service was leaving (status 4 is then not reported; the drain still completes). |
+
+**A status 4 followed by restarts that stay `NOT_SERVING`, or that exit with status 1**, is a
+service of an older build across a schema migration: it waits while the migration runs and then
+refuses the newer schema. That is the expected end state for that build. Deploy the new build;
+restarting the old one does not help.
+
+A service leaves when it sees a migration claim, so **a rolling update across a schema change takes
+the old pods out of service for the whole migration**, and so does upgrading one service while the
+others run. Stop every service first, as the
+[runbook](runbooks/schema-migration.md#the-rule-stop-every-service-before-an-upgrade-that-changes-the-schema)
+says.
+
 ### the health service
 
 Every service serves the standard gRPC health service, `grpc.health.v1.Health` (`Check` and
@@ -90,7 +110,8 @@ Every service serves the standard gRPC health service, `grpc.health.v1.Health` (
 | the service's full name, e.g. `dp.service.query.DpQueryService` | the same |
 | `liveness` | `SERVING` from the moment the port is bound |
 
-All three report `NOT_SERVING` once the process has begun to shut down. A `Watch` is sent that
+All three report `NOT_SERVING` once the process has begun to shut down, or to leave service because
+the schema changed. A `Watch` is sent that
 status and then completed by the server, so a client that watches must expect the stream to end;
 a `Watch` is also ended, with `UNAVAILABLE`, when initialization fails and the process exits.
 
@@ -140,11 +161,13 @@ livenessProbe:
 - The port is bound a few seconds after the container starts (about 6 s in the measurement on
   Kubernetes 1.31), and until then every probe fails to connect. The liveness probe above allows
   30 s; on a node where the JVM starts more slowly than that, add `initialDelaySeconds` to it.
-- **Set `terminationGracePeriodSeconds` above the default of 30**; 60 is a reasonable value. On
-  `SIGTERM` a service waits up to 30 s for its open calls to finish, and only then drains its
-  request handler and flushes its metrics. With the default, a pod that still has a call open at
-  30 s (a long streaming query, an ingestion stream the client has not closed) is killed before
-  that second step.
+- **Set `terminationGracePeriodSeconds: 90`** (the default is 30). On `SIGTERM` a service waits up
+  to 30 s for its open calls to finish, then cancels any still open (an ingestion stream never ends
+  by itself) and waits up to 5 s for them to end, then drains its request handler, which takes up
+  to about 20 s (two 10 s waits plus a last 0.1 s poll), and then flushes its metrics: about 56 s
+  with a call open, which is the normal case for ingestion. 90 s leaves a margin; if you change any
+  of those terms, redo the sum. With a shorter grace period the pod is killed during the drain,
+  and requests the ingestion service had acknowledged and not yet written are lost.
 - `grpc` probes are built into the kubelet from Kubernetes 1.24. Before that, use `tcpSocket` for
   liveness and an `exec` of `grpc_health_probe` for readiness.
 - A probe that still kills the migrating pod is stopped by the migration's takeover limit: after a
@@ -152,9 +175,10 @@ livenessProbe:
   for an operator. That is intended; see the
   [runbook](runbooks/schema-migration.md#the-schema-migration-from-version-n-has-been-abandoned-by-4-processes-in-a-row).
 
-Readiness does not make a rolling update safe across a schema change: the old pods keep serving
-until the new one is ready, which is after the migration. **Stop every dp service before an upgrade
-that changes the schema**; the procedure is in the
+Readiness does not make a rolling update safe across a schema change. Old pods of a build before
+#331 keep serving until the new one is ready, which is after the migration; old pods of a build
+with it leave service when the migration starts, so the service is down for the migration either
+way. **Stop every dp service before an upgrade that changes the schema**; the procedure is in the
 [runbook](runbooks/schema-migration.md#upgrading-to-a-release-that-changes-the-schema).
 
 ### a sharded deployment needs the `inprog` privilege

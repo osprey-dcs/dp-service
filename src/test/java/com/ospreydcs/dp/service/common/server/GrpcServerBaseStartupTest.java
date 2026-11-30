@@ -5,6 +5,8 @@ import com.ospreydcs.dp.grpc.v1.query.QueryDataRequest;
 import com.ospreydcs.dp.grpc.v1.query.QueryDataResponse;
 import com.ospreydcs.dp.service.common.grpc.GrpcHealthService;
 import com.ospreydcs.dp.service.common.grpc.GrpcHealthService.ServingStatus;
+import com.ospreydcs.dp.service.common.mongo.migration.SchemaVersionMarker.MarkerState;
+import com.ospreydcs.dp.service.common.mongo.migration.SchemaWatch;
 import com.ospreydcs.dp.service.common.telemetry.DpMetrics;
 import com.ospreydcs.dp.service.common.telemetry.DpTelemetry;
 import io.grpc.CallOptions;
@@ -17,6 +19,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.ClientCalls;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
@@ -28,11 +31,14 @@ import org.junit.Test;
 
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -67,10 +73,28 @@ public class GrpcServerBaseStartupTest {
     private TestServer server;
     private ManagedChannel channel;
 
-    /** Answers the one method the test calls; a call that arrives here passed the gate. */
+    /** Answers the methods the test calls; a call that arrives here passed the gate. */
     private static class TestService extends DpQueryServiceGrpc.DpQueryServiceImplBase {
 
         final AtomicInteger calls = new AtomicInteger();
+        final CountDownLatch streamOpen = new CountDownLatch(1);
+        final CountDownLatch streamCancelled = new CountDownLatch(1);
+        // shared with the server, for the order of what happened
+        volatile ConcurrentLinkedQueue<String> events;
+
+        /** Holds the stream open until the client or the server ends it, as ingestion does. */
+        @Override
+        public void queryDataStream(
+                QueryDataRequest request, StreamObserver<QueryDataResponse> observer) {
+            ((ServerCallStreamObserver<QueryDataResponse>) observer).setOnCancelHandler(() -> {
+                if (events != null) {
+                    events.add("stream-cancelled");
+                }
+                streamCancelled.countDown();
+            });
+            observer.onNext(QueryDataResponse.getDefaultInstance());
+            streamOpen.countDown();
+        }
 
         @Override
         public void queryData(QueryDataRequest request, StreamObserver<QueryDataResponse> observer) {
@@ -111,10 +135,50 @@ public class GrpcServerBaseStartupTest {
         final AtomicReference<Integer> haltStatus = new AtomicReference<>();
         final CountDownLatch halted = new CountDownLatch(1);
 
+        // the schema watch: null starts the production one, which finds no database registered
+        volatile AtomicReference<MarkerState> marker = null;
+        final AtomicInteger watchStarts = new AtomicInteger();
+        volatile SchemaWatch startedWatch;
+        volatile long terminationTimeoutMillis = 30_000L;
+        volatile Runnable beforeWatchStart = null;
+
+        // what happened, in order
+        final ConcurrentLinkedQueue<String> events = new ConcurrentLinkedQueue<>();
+        // when set, finiService_() blocks on it
+        volatile CountDownLatch finiRelease = null;
+        final CountDownLatch finiEntered = new CountDownLatch(1);
+
         TestServer(TestService service, int metricsPort) {
             super(service);
             this.service = service;
             this.metricsPort = metricsPort;
+            service.events = events;
+        }
+
+        @Override
+        protected SchemaWatch startSchemaWatch(Consumer<String> onLeave) {
+            watchStarts.incrementAndGet();
+            final AtomicReference<MarkerState> source = marker;
+            if (source == null) {
+                return super.startSchemaWatch(onLeave);
+            }
+            final SchemaWatch watch = SchemaWatch.startForTest(
+                    DpMetrics.SERVICE_QUERY, source::get, 5, 20L, onLeave, haltStatus::set);
+            startedWatch = watch;
+            return watch;
+        }
+
+        @Override
+        protected void beforeSchemaWatchStart() {
+            final Runnable hook = beforeWatchStart;
+            if (hook != null) {
+                hook.run();
+            }
+        }
+
+        @Override
+        protected long terminationTimeoutMillis() {
+            return terminationTimeoutMillis;
         }
 
         @Override
@@ -140,6 +204,17 @@ public class GrpcServerBaseStartupTest {
         protected void finiService_() {
             finiCalls.incrementAndGet();
             finiThread.set(Thread.currentThread().getName());
+            events.add("fini-start");
+            finiEntered.countDown();
+            final CountDownLatch release = finiRelease;
+            if (release != null) {
+                try {
+                    assertTrue(release.await(60, TimeUnit.SECONDS));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            events.add("fini-end");
         }
 
         @Override
@@ -159,6 +234,7 @@ public class GrpcServerBaseStartupTest {
 
         @Override
         protected void exitProcess(int status) {
+            events.add("exit:" + status);
             exitStatus.set(status);
             exited.countDown();
         }
@@ -194,6 +270,7 @@ public class GrpcServerBaseStartupTest {
             telemetrySdk.close();
         }
         InitializationStatus.resetForTest();
+        SchemaWatch.clear();
     }
 
     private void installMetricReader() {
@@ -603,5 +680,253 @@ public class GrpcServerBaseStartupTest {
         assertEquals(GrpcServerBase.Lifecycle.STOPPING, server.getLifecycle());
         assertEquals(0, server.finiCalls.get());
         assertNotNull(server.getInitThread());
+    }
+
+    // ------------------------------------------------------------------
+    // leaving service when the schema changes (#331)
+    // ------------------------------------------------------------------
+
+    private static MarkerState currentMarker() {
+        return new MarkerState(
+                true, 5, false, null, null, null, 0L, null, 0, false, null, null, null, null);
+    }
+
+    private static MarkerState claimedMarker() {
+        return new MarkerState(
+                true, 5, true, Instant.now(), "newer-build-host", "token", 0L, null, 0, false,
+                null, null, 6, null);
+    }
+
+    /** Starts through run() with a fake marker, and returns once the server is READY. */
+    private Thread startWatchedServer(AtomicReference<MarkerState> marker) throws Exception {
+        server = new TestServer(new TestService(), freePort());
+        server.marker = marker;
+        final Thread main = runInBackground(server);
+        assertTrue(server.initEntered.await(30, TimeUnit.SECONDS));
+        channel = Grpc.newChannelBuilder(
+                "localhost:" + server.getBoundPort(), InsecureChannelCredentials.create()).build();
+        server.release.countDown();
+        server.awaitInitThread();
+        assertEquals(GrpcServerBase.Lifecycle.READY, server.getLifecycle());
+        return main;
+    }
+
+    /** Opens a server-streaming call that stays open; returns what its client receives. */
+    private BlockingQueue<Object> openStream() throws InterruptedException {
+        final BlockingQueue<Object> received = new LinkedBlockingQueue<>();
+        DpQueryServiceGrpc.newStub(channel).queryDataStream(
+                QueryDataRequest.getDefaultInstance(), new StreamObserver<>() {
+                    @Override
+                    public void onNext(QueryDataResponse response) {
+                    }
+
+                    @Override
+                    public void onError(Throwable throwable) {
+                        received.add(throwable);
+                    }
+
+                    @Override
+                    public void onCompleted() {
+                        received.add("completed");
+                    }
+                });
+        assertTrue(server.service.streamOpen.await(30, TimeUnit.SECONDS));
+        return received;
+    }
+
+    @Test
+    public void testLeaveCancelsOpenCallsDrainsAndExitsWithStatusFour() throws Exception {
+
+        installMetricReader();
+        final AtomicReference<MarkerState> marker = new AtomicReference<>(currentMarker());
+        final Thread main = startWatchedServer(marker);
+        assertNotNull("a READY server with a marker source runs a watch", server.getSchemaWatch());
+        assertNotNull(
+                "the read-age gauge reports while the watch runs",
+                gaugeValue(DpMetrics.METRIC_SCHEMA_WATCH_READ_AGE));
+
+        final BlockingQueue<Object> watch = openWatch();
+        final BlockingQueue<Object> stream = openStream();
+
+        final long startNanos = System.nanoTime();
+        marker.set(claimedMarker());
+
+        assertTrue("a leave must end the process", server.exited.await(30, TimeUnit.SECONDS));
+        assertEquals(
+                Integer.valueOf(GrpcServerBase.EXIT_STATUS_SCHEMA_CHANGED), server.exitStatus.get());
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue(
+                "an open stream and a health Watch must not hold the exit: " + elapsedMillis + " ms",
+                elapsedMillis < 10_000);
+        main.join(TimeUnit.SECONDS.toMillis(30));
+        assertFalse(main.isAlive());
+
+        // the open stream was cancelled
+        assertTrue(server.service.streamCancelled.await(10, TimeUnit.SECONDS));
+        final Object streamEnd = stream.poll(10, TimeUnit.SECONDS);
+        assertTrue("the client's stream must end in an error: " + streamEnd,
+                streamEnd instanceof StatusRuntimeException);
+
+        // health went NOT_SERVING on all three names, the Watch saw it, and the gate is closed
+        final GrpcHealthService health = server.getHealthService();
+        assertEquals(ServingStatus.NOT_SERVING, health.getStatus(""));
+        assertEquals(ServingStatus.NOT_SERVING, health.getStatus(SERVICE_FULL_NAME));
+        assertEquals(
+                ServingStatus.NOT_SERVING, health.getStatus(GrpcServerBase.HEALTH_SERVICE_LIVENESS));
+        assertEquals(ServingStatus.NOT_SERVING, watch.poll(10, TimeUnit.SECONDS));
+        assertFalse(server.isGateOpen());
+        assertEquals(
+                InitializationStatus.Phase.SCHEMA_CHANGED, InitializationStatus.current().phase());
+        try {
+            callService();
+            fail("a new call must be refused");
+        } catch (StatusRuntimeException ex) {
+            assertEquals(Status.Code.UNAVAILABLE, ex.getStatus().getCode());
+        }
+
+        // drained once, by run(), before the exit
+        assertEquals(1, server.finiCalls.get());
+        assertEquals("test-main", server.finiThread.get());
+        assertEquals(
+                List.of("stream-cancelled", "fini-start", "fini-end", "exit:4"),
+                List.copyOf(server.events));
+        assertEquals(GrpcServerBase.Lifecycle.SCHEMA_CHANGED, server.getLifecycle());
+        assertTrue(server.startedWatch.isStopped());
+
+        // System.exit() runs the shutdown hook: it must leave SCHEMA_CHANGED and not drain again
+        server.stopServer();
+        assertEquals(GrpcServerBase.Lifecycle.SCHEMA_CHANGED, server.getLifecycle());
+        assertEquals(1, server.finiCalls.get());
+        assertNull(server.haltStatus.get());
+    }
+
+    @Test
+    public void testStopDuringTheDrainWaitsForItBeforeShuttingTelemetryDown() throws Exception {
+
+        // A SIGTERM arriving while run() drains: the JVM halts when the hooks return, so a hook
+        // that did not wait would cut the drain short, and one that shut telemetry down first
+        // would send the drain's measurements into a closed provider.
+        installMetricReader();
+        final AtomicReference<MarkerState> marker = new AtomicReference<>(currentMarker());
+        startWatchedServer(marker);
+        server.finiRelease = new CountDownLatch(1);
+
+        marker.set(claimedMarker());
+        assertTrue(server.finiEntered.await(30, TimeUnit.SECONDS));
+
+        final CountDownLatch stopped = new CountDownLatch(1);
+        final Thread hook = new Thread(() -> {
+            try {
+                server.stopServer();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            server.events.add("stop-returned");
+            stopped.countDown();
+        }, "test-hook");
+        hook.setDaemon(true);
+        hook.start();
+
+        assertFalse("the stop must wait for the drain", stopped.await(500, TimeUnit.MILLISECONDS));
+        assertTrue("telemetry must outlive the drain", DpTelemetry.isInitialized());
+        assertEquals(1, server.finiCalls.get());
+
+        server.finiRelease.countDown();
+        assertTrue(stopped.await(30, TimeUnit.SECONDS));
+        assertTrue(server.exited.await(30, TimeUnit.SECONDS));
+
+        final List<String> events = List.copyOf(server.events);
+        assertTrue(events.toString(), events.indexOf("fini-end") < events.indexOf("stop-returned"));
+        assertEquals("the stop must not drain a second time", 1, server.finiCalls.get());
+        assertFalse(DpTelemetry.isInitialized());
+        assertEquals(GrpcServerBase.Lifecycle.SCHEMA_CHANGED, server.getLifecycle());
+    }
+
+    @Test
+    public void testLeaveAfterTheStopHasBegunDoesNothing() throws Exception {
+
+        installMetricReader();
+        startWatchedServer(new AtomicReference<>(currentMarker()));
+
+        server.stopServer();
+        assertEquals(GrpcServerBase.Lifecycle.STOPPING, server.getLifecycle());
+        assertNull("the stop takes the watch", server.getSchemaWatch());
+        assertTrue(server.startedWatch.isStopped());
+
+        server.leaveService("a leave result read just before the stop");
+        assertEquals(GrpcServerBase.Lifecycle.STOPPING, server.getLifecycle());
+        assertNull(server.exitStatus.get());
+        assertEquals(1, server.finiCalls.get());
+    }
+
+    @Test
+    public void testStopThatWinsTheRaceWithTheWatchStartLeavesNoWatchRunning() throws Exception {
+
+        installMetricReader();
+        server = new TestServer(new TestService(), freePort());
+        server.marker = new AtomicReference<>(currentMarker());
+        // the stop runs after the server became READY and before the watch starts
+        server.beforeWatchStart = () -> {
+            try {
+                server.stopServer();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        server.start();
+        server.release.countDown();
+        server.awaitInitThread();
+
+        assertEquals(GrpcServerBase.Lifecycle.STOPPING, server.getLifecycle());
+        assertEquals("no watch may start after the stop", 0, server.watchStarts.get());
+        assertNull(server.getSchemaWatch());
+    }
+
+    @Test
+    public void testServerWithNoRegisteredDatabaseStartsNoWatch() throws Exception {
+
+        installMetricReader();
+        // left by an earlier server in this JVM; start() must not pick it up
+        try (com.mongodb.client.MongoClient client =
+                     com.mongodb.client.MongoClients.create("mongodb://localhost:1")) {
+            SchemaWatch.register(client.getDatabase("left-behind"));
+            startServer(freePort());
+            server.release.countDown();
+            server.awaitInitThread();
+        }
+
+        assertEquals(GrpcServerBase.Lifecycle.READY, server.getLifecycle());
+        assertEquals("the production start was asked", 1, server.watchStarts.get());
+        assertNull(server.getSchemaWatch());
+        assertNull(
+                "the gauge reports nothing with no watch",
+                gaugeValue(DpMetrics.METRIC_SCHEMA_WATCH_READ_AGE));
+    }
+
+    @Test
+    public void testStopCancelsACallStillOpenAfterTheTerminationWaitBeforeDraining()
+            throws Exception {
+
+        // An ingestion stream never ends by itself; while its producer streams the handler's
+        // queue never empties, and the drain could not finish its work.
+        installMetricReader();
+        startServer(freePort());
+        server.terminationTimeoutMillis = 300L;
+        server.release.countDown();
+        server.awaitInitThread();
+        final BlockingQueue<Object> stream = openStream();
+
+        final long startNanos = System.nanoTime();
+        server.stopServer();
+        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertTrue(server.service.streamCancelled.await(10, TimeUnit.SECONDS));
+        assertTrue("waited " + elapsedMillis + " ms", elapsedMillis >= 300L);
+        assertTrue(stream.poll(10, TimeUnit.SECONDS) instanceof StatusRuntimeException);
+        final List<String> events = List.copyOf(server.events);
+        assertTrue(
+                "the call must be cancelled before the drain: " + events,
+                events.indexOf("stream-cancelled") >= 0
+                        && events.indexOf("stream-cancelled") < events.indexOf("fini-start"));
     }
 }

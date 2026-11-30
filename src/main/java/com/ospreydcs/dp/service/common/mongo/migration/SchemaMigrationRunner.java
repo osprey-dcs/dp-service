@@ -69,8 +69,23 @@ import java.util.concurrent.TimeUnit;
  * <p><b>A process that does not hold the claim waits for as long as the migration shows a sign of
  * life (issue #293).</b> The gRPC port is bound before this runs, so a waiting process is up and
  * {@code NOT_SERVING}, not absent; exiting after a fixed five minutes and being restarted, as it
- * did before, was a crash loop for the length of a migration. See {@link #migrateOrWait()} for
+ * did before, was a crash loop for the length of a migration. See {@link #migrateOrWait} for
  * what counts as a sign of life and for the states that still end the wait.
+ *
+ * <p><b>A claim records its holder's target, and a migration records its start (issue #331).</b>
+ * {@code claimTargetVersion} lets a waiter tell a claim it may take over from a newer build's,
+ * which it never takes over or releases. {@code applyingVersion} is written before a migration's
+ * first operation and removed only by the write that records it, so a migration left partway is
+ * visible to every later process, through a release and the manual clear alike; a build whose
+ * target is below it never serves the database. And a claim at this build's own version is waited
+ * on rather than read as "current": it is a newer build's migration, or a same-build holder that
+ * died before releasing.
+ *
+ * <p><b>After an ordinary claim the migrator waits {@link #CLAIM_QUIET_PERIOD_MILLIS} before its
+ * first write</b>, so that services of a build carrying {@link SchemaWatch} that are still serving
+ * see the claim and leave first. That narrows the window in which a write from a previous build
+ * lands during a migration; it does not close it, which is why the runbook's rule to stop every
+ * service before a schema upgrade stands.
  */
 public class SchemaMigrationRunner {
 
@@ -172,6 +187,20 @@ public class SchemaMigrationRunner {
      */
     static final long ORPHAN_WAIT_LOG_INTERVAL_MILLIS = 60_000L;
 
+    /**
+     * How long a process waits after an ordinary claim before its first migration write, with its
+     * heartbeat running (issue #331). Twelve {@link SchemaWatch#SCHEMA_WATCH_INTERVAL_MILLIS}: a
+     * serving process that sees the claim on its second read takes about 10 s to see it, plus the
+     * cancellation, plus a handler drain bounded at about 20 s. Sixty seconds leaves a margin for a
+     * watcher that needs several reads, and costs nothing against a migration of hours.
+     *
+     * <p>A constant, coupled to the watch interval of <i>older</i> builds, which a newer build
+     * cannot read from their configuration. Not applied to a takeover, which follows at least
+     * {@code schemaMigrationStaleAfterSeconds} without a heartbeat, nor to a fresh stamp, which
+     * migrates nothing.
+     */
+    public static final long CLAIM_QUIET_PERIOD_MILLIS = 60_000L;
+
     /** The lease timings, in milliseconds. */
     protected record LeaseTimings(
             long heartbeatIntervalMillis, long staleAfterMillis, long orphanCheckIntervalMillis) {
@@ -183,6 +212,7 @@ public class SchemaMigrationRunner {
     private final int targetVersion;
     private final long claimWaitTimeoutMillis;
     private final long claimWaitPollMillis;
+    private final long claimQuietPeriodMillis;
 
     // null: read from configuration in run()
     private final LeaseTimings leaseTimingsOverride;
@@ -193,10 +223,15 @@ public class SchemaMigrationRunner {
      *     check must be run
      */
     public SchemaMigrationRunner(MongoDatabase database, MongoDatabase adminDatabase) {
-        this(database, adminDatabase, MIGRATIONS, SCHEMA_VERSION);
+        this(database, adminDatabase, MIGRATIONS, SCHEMA_VERSION,
+                CLAIM_WAIT_TIMEOUT_MILLIS, CLAIM_WAIT_POLL_MILLIS, null, CLAIM_QUIET_PERIOD_MILLIS);
     }
 
-    /** Test seam: run an alternative migration list against a target version. */
+    /**
+     * Test seam: run an alternative migration list against a target version. The claim quiet
+     * period is 0 here and in the other test seam: only the production constructor waits it, or
+     * every test that migrates would cost a minute per claim.
+     */
     public SchemaMigrationRunner(
             MongoDatabase database, MongoDatabase adminDatabase,
             List<Migration> migrations, int targetVersion) {
@@ -217,6 +252,20 @@ public class SchemaMigrationRunner {
             long claimWaitTimeoutMillis,
             long claimWaitPollMillis,
             LeaseTimings leaseTimings) {
+        this(database, adminDatabase, migrations, targetVersion, claimWaitTimeoutMillis,
+                claimWaitPollMillis, leaseTimings, 0L);
+    }
+
+    /** Test seam: as above, with a claim quiet period. */
+    protected SchemaMigrationRunner(
+            MongoDatabase database,
+            MongoDatabase adminDatabase,
+            List<Migration> migrations,
+            int targetVersion,
+            long claimWaitTimeoutMillis,
+            long claimWaitPollMillis,
+            LeaseTimings leaseTimings,
+            long claimQuietPeriodMillis) {
         this.database = database;
         this.adminDatabase = adminDatabase;
         this.migrations = migrations;
@@ -224,6 +273,7 @@ public class SchemaMigrationRunner {
         this.claimWaitTimeoutMillis = claimWaitTimeoutMillis;
         this.claimWaitPollMillis = claimWaitPollMillis;
         this.leaseTimingsOverride = leaseTimings;
+        this.claimQuietPeriodMillis = claimQuietPeriodMillis;
     }
 
     protected static ConfigurationManager configMgr() {
@@ -237,12 +287,16 @@ public class SchemaMigrationRunner {
      * check: an operator who migrates out of band still must not run this binary against a schema it
      * does not match.
      *
+     * <p>On success the database is registered with {@link SchemaWatch#register}, so that the
+     * server watches the marker once it serves (issue #331). Nothing is registered on failure.
+     *
      * @throws DpException if the schema cannot be established or a migration fails. The caller must
      *     abort startup.
      */
     public void run() throws DpException {
         try {
             establishSchema();
+            SchemaWatch.register(database);
         } finally {
             // Whatever was being done about the schema is over: the rest of initialization, or the
             // failure exit, is not a migration.
@@ -270,8 +324,7 @@ public class SchemaMigrationRunner {
                     orphanCheckFailure);
         }
 
-        final boolean applyMigrations = configMgr().getConfigBoolean(
-                CFG_KEY_RUN_MIGRATIONS_ON_STARTUP, DEFAULT_RUN_MIGRATIONS_ON_STARTUP);
+        final boolean applyMigrations = applyMigrationsOnStartup();
 
         SchemaVersionMarker.MarkerState state = SchemaVersionMarker.read(database);
 
@@ -279,10 +332,9 @@ public class SchemaMigrationRunner {
             state = establishMarker();
         }
 
-        if (state.version() == targetVersion) {
-            logger.info("schema version {} is current; no migration needed", targetVersion);
-            return;
-        }
+        // The order is load-bearing (issue #331, D4): the claim check comes before the
+        // applyMigrations check, or a claim at the target would be refused as "requires
+        // migration" against a database already at it, instead of being waited on.
 
         if (state.version() > targetVersion) {
             // The database was written by a newer service than this binary. Its data may already use
@@ -296,16 +348,80 @@ public class SchemaMigrationRunner {
                             + "migrations are not supported.");
         }
 
-        if (!applyMigrations) {
-            throw new DpException(
-                    "database schema version " + state.version() + " requires migration to "
-                            + targetVersion + ", but " + CFG_KEY_RUN_MIGRATIONS_ON_STARTUP
-                            + " is disabled. Migrate out of band and restart, or enable the setting.");
+        if (!state.migrating() && isApplyingAboveTarget(state)) {
+            throw applyingAboveTarget(state);
         }
 
-        // Whether or not the marker already shows a migration in progress, the path is the same
-        // loop: claim if the marker is unclaimed, otherwise wait for, or take over from, the holder.
-        migrateOrWait();
+        if (state.version() == targetVersion && !state.migrating()
+                && state.applyingVersion() == null) {
+            logger.info("schema version {} is current; no migration needed", targetVersion);
+            return;
+        }
+
+        if (state.version() == targetVersion && state.migrating()) {
+            // A newer build's migration, or a holder of this build that recorded its last
+            // migration and died before releasing. With migrations enabled the claim must stay
+            // takeable, or that second case is an outage until the manual clear; the takeover
+            // filter refuses a newer build's claim. With them disabled, wait only.
+            migrateOrWait(!applyMigrations);
+            return;
+        }
+
+        if (state.version() < targetVersion) {
+            if (!applyMigrations) {
+                throw requiresMigration(state);
+            }
+            // Whether or not the marker already shows a migration in progress, the path is the
+            // same loop: claim if the marker is unclaimed, otherwise wait for, or take over from,
+            // the holder.
+            migrateOrWait(false);
+            return;
+        }
+
+        throw corruptMarker(state);
+    }
+
+    private boolean isApplyingAboveTarget(SchemaVersionMarker.MarkerState state) {
+        return state.applyingVersion() != null && state.applyingVersion() > targetVersion;
+    }
+
+    private DpException requiresMigration(SchemaVersionMarker.MarkerState state) {
+        return new DpException(
+                "database schema version " + state.version() + " requires migration to "
+                        + targetVersion + ", but " + CFG_KEY_RUN_MIGRATIONS_ON_STARTUP
+                        + " is disabled. Migrate out of band and restart, or enable the setting.");
+    }
+
+    /**
+     * A newer build's migration was started on this database and not completed: its data may be
+     * partway into a schema this build does not know (issue #331, D5). This is what keeps an
+     * older build from serving after such a migration's claim was released or cleared by hand.
+     */
+    private DpException applyingAboveTarget(SchemaVersionMarker.MarkerState state) {
+        return new DpException(
+                "schema migration version " + state.applyingVersion() + ", newer than this "
+                        + "service supports (" + targetVersion + "), was started on this database "
+                        + "and not completed. The data may be partway into a schema this build "
+                        + "does not know, so this service will not serve it. Deploy a build of "
+                        + "at least schema version " + state.applyingVersion() + " to resume the "
+                        + "migration, or see \"Rolling back\" in "
+                        + "doc/runbooks/schema-migration.md.");
+    }
+
+    /**
+     * A marker at this build's version, unclaimed, recording a migration at or below it as started
+     * and not completed. No code path writes that: only a hand edit or a partial restore does, so
+     * this refuses rather than guess which way it was meant.
+     */
+    private DpException corruptMarker(SchemaVersionMarker.MarkerState state) {
+        return new DpException(
+                "the schema version marker is inconsistent: it is at version " + state.version()
+                        + ", not claimed, and records migration version " + state.applyingVersion()
+                        + " as started and not completed ('"
+                        + SchemaVersionMarker.FIELD_APPLYING_VERSION + "'). No service writes "
+                        + "that state; it follows a hand edit or a partial restore. Establish "
+                        + "which is right and repair the marker; see \"Rolling back\" in "
+                        + "doc/runbooks/schema-migration.md.");
     }
 
     /**
@@ -380,6 +496,15 @@ public class SchemaMigrationRunner {
         } catch (DpException | RuntimeException ex) {
             return ex.getMessage();
         }
+    }
+
+    /**
+     * Whether this process may apply migrations, from {@link #CFG_KEY_RUN_MIGRATIONS_ON_STARTUP}.
+     * Overridable for the test only, since the configuration is read once per JVM.
+     */
+    protected boolean applyMigrationsOnStartup() {
+        return configMgr().getConfigBoolean(
+                CFG_KEY_RUN_MIGRATIONS_ON_STARTUP, DEFAULT_RUN_MIGRATIONS_ON_STARTUP);
     }
 
     private static LeaseTimings configuredLeaseTimings() {
@@ -461,8 +586,18 @@ public class SchemaMigrationRunner {
      * clock is compared across hosts, so skew can neither cause nor prevent a takeover, and a claim
      * with no token (a 1.16.0 holder) has nothing to watch and is never stale. The cost is that a
      * waiter always waits one full {@code staleAfter}, even for a holder that died days ago.
+     *
+     * <p><b>A claim this build may not hold is never taken over (issue #331, D5)</b>: one whose
+     * {@code claimTargetVersion} is above this build's target, or one with no recorded target at
+     * or above it. The waiter keeps waiting under the deadline, and that test comes before the
+     * takeover cap, so a newer build's claim at the cap ends this waiter with the deadline's
+     * message, not with the cap's, which would be wrong about whose claim it is.
+     *
+     * @param waitOnly never claim and never take over: return when the claim clears at the
+     *     target, throw on everything that already throws. Used when migrations are disabled and
+     *     the marker is claimed at the target.
      */
-    private void migrateOrWait() throws DpException {
+    private void migrateOrWait(boolean waitOnly) throws DpException {
 
         final String host = processIdentity();
         long deadline = System.currentTimeMillis() + claimWaitTimeoutMillis;
@@ -494,10 +629,13 @@ public class SchemaMigrationRunner {
         int lastVersion = state.version();
 
         boolean waiting = false;
+        boolean foreignClaim = false;
+        final Set<String> notTakenOverLogged = new HashSet<>();
 
         while (true) {
 
-            if (!state.migrating() && state.version() == targetVersion) {
+            if (!state.migrating() && state.version() == targetVersion
+                    && state.applyingVersion() == null) {
                 logger.info(
                         "schema migration by another process completed; database is at version {}",
                         targetVersion);
@@ -513,6 +651,15 @@ public class SchemaMigrationRunner {
                                 + "build migrated it while this one was waiting. Deploy a service "
                                 + "build of at least that schema version. Downgrade migrations are "
                                 + "not supported.");
+            }
+
+            if (!state.migrating() && isApplyingAboveTarget(state)) {
+                throw applyingAboveTarget(state);
+            }
+
+            if (!state.migrating() && state.version() == targetVersion) {
+                // unclaimed at the target with a migration at or below it recorded as started
+                throw corruptMarker(state);
             }
 
             if (state.version() > lastVersion) {
@@ -554,18 +701,25 @@ public class SchemaMigrationRunner {
             }
 
             boolean stale = false;
+            foreignClaim = false;
 
             if (!state.migrating()) {
 
+                if (waitOnly) {
+                    // Released below the target, which only a rewound marker produces. Wait-only
+                    // mode never claims.
+                    throw requiresMigration(state);
+                }
+
                 // Unclaimed and below the target: nobody has started, or a holder released without
                 // completing. Claim at whatever version it actually reached.
-                final SchemaVersionMarker.Claim claim =
-                        SchemaVersionMarker.claimForMigration(database, state.version(), host);
+                final SchemaVersionMarker.Claim claim = SchemaVersionMarker.claimForMigration(
+                        database, state.version(), targetVersion, host);
                 if (claim != null) {
                     logger.info(
                             "claimed schema migration from version {} to {} as {}",
                             claim.fromVersion(), targetVersion, host);
-                    migrateWithClaim(claim);
+                    migrateWithClaim(claim, true);
                     return;
                 }
                 // Refused: another process claimed first, or the version moved. Wait and re-read.
@@ -596,7 +750,32 @@ public class SchemaMigrationRunner {
                 }
                 stale = now - watchedSinceNanos >= staleAfterNanos;
 
-                if (stale && state.takeoverCount() >= MAX_TAKEOVERS_PER_VERSION) {
+                if (!SchemaVersionMarker.mayBeHeldBy(state, targetVersion)) {
+                    // A newer build's claim, or one that may be (issue #331, D5). Never taken over
+                    // and never released by this build. Tested before the cap below, which would
+                    // otherwise blame this claim's history on the wrong build.
+                    foreignClaim = true;
+                    if (notTakenOverLogged.add(state.claimToken())) {
+                        logger.info(
+                                "the schema migration held by {} targets {}, beyond this "
+                                        + "service's schema version {}; this process waits for it "
+                                        + "and will not take it over",
+                                describeHolder(state),
+                                state.claimTargetVersion() == null
+                                        ? "an unrecorded version" : "version " + state.claimTargetVersion(),
+                                targetVersion);
+                    }
+                } else if (waitOnly) {
+                    // Migrations are disabled: a claim at the target is waited on, never taken
+                    // over, and a dead holder's needs the manual clear.
+                    if (stale && notTakenOverLogged.add(state.claimToken())) {
+                        logger.warn(
+                                "the schema migration held by {} appears abandoned, but {} is "
+                                        + "disabled, so this process will not take it over; "
+                                        + "clear the claim by hand (doc/runbooks/schema-migration.md)",
+                                describeHolder(state), CFG_KEY_RUN_MIGRATIONS_ON_STARTUP);
+                    }
+                } else if (stale && state.takeoverCount() >= MAX_TAKEOVERS_PER_VERSION) {
                     throw new DpException(
                             "the schema migration from version " + state.version() + " has been "
                                     + "abandoned by " + (MAX_TAKEOVERS_PER_VERSION + 1)
@@ -608,7 +787,7 @@ public class SchemaMigrationRunner {
                                     + "see doc/runbooks/schema-migration.md.");
                 }
 
-                if (stale && (orphanCheckDue
+                if (stale && !foreignClaim && !waitOnly && (orphanCheckDue
                         || now - lastOrphanCheckNanos >= orphanCheckIntervalNanos)) {
 
                     // A takeover always follows a check made now that found nothing, never a
@@ -635,7 +814,7 @@ public class SchemaMigrationRunner {
 
                     if (orphanCheckFailure == null && orphans.isEmpty()) {
                         final SchemaVersionMarker.Claim claim = SchemaVersionMarker.takeOverClaim(
-                                database, watchedToken, watchedSeq, host,
+                                database, watchedToken, watchedSeq, targetVersion, host,
                                 MAX_TAKEOVERS_PER_VERSION);
                         if (claim != null) {
                             logger.warn(
@@ -645,7 +824,7 @@ public class SchemaMigrationRunner {
                                     describeHolder(state), leaseTimings.staleAfterMillis(),
                                     claim.fromVersion(), host, state.takeoverCount() + 1,
                                     MAX_TAKEOVERS_PER_VERSION);
-                            migrateWithClaim(claim);
+                            migrateWithClaim(claim, false);
                             return;
                         }
                         // Refused: another waiter won, or the holder was alive after all and its
@@ -678,8 +857,8 @@ public class SchemaMigrationRunner {
             }
 
             if (System.currentTimeMillis() >= deadline) {
-                throw new DpException(
-                        describeTimeout(state, stale, orphans, orphanCheckFailure));
+                throw new DpException(describeTimeout(
+                        state, stale, orphans, orphanCheckFailure, foreignClaim, waitOnly));
             }
 
             try {
@@ -704,12 +883,24 @@ public class SchemaMigrationRunner {
      * reports a lost claim.
      *
      * <p>A takeover can hand back a version this method has nothing to apply for, since the
-     * takeover's filter does not include the version. At the target, the previous holder recorded
-     * its last migration and stopped before releasing: apply nothing and release. Above the
-     * target, a newer build's migrator stopped partway and this older binary took its claim:
-     * release it, so that a process of the newer build can claim afresh, and refuse to start.
+     * takeover's filter does not include the version. <b>At the target</b>, the previous holder
+     * was of this build or an older one (the filter admits nothing else, issue #331) and recorded
+     * its last migration before it stopped: apply nothing and release. <b>Above the target</b>
+     * cannot happen through the filter, which admits no claim whose version can exceed this
+     * build's target; only a marker edited by hand between the read and the write reaches it. It
+     * refuses to start and <b>leaves the claim in place</b>: releasing it would hand back what may
+     * be a newer build's claim as though this process had any business with it, which is the
+     * defect #331 fixed. The claim is then that build's to resume, or an operator's to clear.
+     *
+     * <p>After an ordinary claim, and before the first write, the process waits
+     * {@link #CLAIM_QUIET_PERIOD_MILLIS} with its heartbeat running, so that serving processes see
+     * the claim and leave first. Not after a takeover, which follows at least
+     * {@code staleAfter} without a heartbeat.
+     *
+     * @param ordinaryClaim true for a claim of an unclaimed marker, false for a takeover
      */
-    private void migrateWithClaim(SchemaVersionMarker.Claim claim) throws DpException {
+    private void migrateWithClaim(SchemaVersionMarker.Claim claim, boolean ordinaryClaim)
+            throws DpException {
 
         final ClaimHeartbeat heartbeat =
                 new ClaimHeartbeat(database, claim, leaseTimings.heartbeatIntervalMillis());
@@ -717,14 +908,19 @@ public class SchemaMigrationRunner {
         try {
             if (claim.fromVersion() > targetVersion) {
                 heartbeat.stop();
-                SchemaVersionMarker.releaseClaim(database, claim);
                 throw new DpException(
                         "database schema version " + claim.fromVersion() + " is newer than this "
-                                + "service supports (" + targetVersion + "); a newer build's "
-                                + "migration was abandoned partway and this process took its claim "
-                                + "over. The claim has been released so that a process of that "
-                                + "build can resume it. Deploy a service build of at least that "
-                                + "schema version. Downgrade migrations are not supported.");
+                                + "service supports (" + targetVersion + "), which the claim this "
+                                + "process just took over should not have allowed: the marker was "
+                                + "most likely edited while it was being read. The claim has been "
+                                + "left in place, held by this process's token, for a build of at "
+                                + "least that schema version to take over or for an operator to "
+                                + "clear (doc/runbooks/schema-migration.md). Downgrade migrations "
+                                + "are not supported.");
+            }
+
+            if (ordinaryClaim) {
+                waitQuietPeriod(claim);
             }
 
             applyPending(claim, heartbeat);
@@ -735,6 +931,30 @@ public class SchemaMigrationRunner {
 
         } finally {
             heartbeat.stop();
+        }
+    }
+
+    private void waitQuietPeriod(SchemaVersionMarker.Claim claim) throws DpException {
+        if (claimQuietPeriodMillis <= 0) {
+            return;
+        }
+        final boolean pending = migrations.stream()
+                .anyMatch(migration -> migration.version() > claim.fromVersion());
+        if (!pending) {
+            return;
+        }
+        InitializationStatus.setMigrating(claim.fromVersion() + 1, targetVersion);
+        logger.info(
+                "waiting {} ms before the first migration write, so that running services see the "
+                        + "claim and leave service first",
+                claimQuietPeriodMillis);
+        try {
+            Thread.sleep(claimQuietPeriodMillis);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new DpException(
+                    "interrupted during the schema migration claim's quiet period; nothing was "
+                            + "migrated");
         }
     }
 
@@ -761,6 +981,11 @@ public class SchemaMigrationRunner {
      *       fail, so there is nothing to mark.</li>
      * </ul>
      * A lost claim ({@link ClaimLostException}) is never marked: the claim is another process's.
+     *
+     * <p>Before each {@code apply()} the migration's version is recorded as
+     * {@code applyingVersion} ({@link SchemaVersionMarker#markApplying}), and its
+     * {@code recordApplied()} removes it (issue #331). A failure of that write is a marker-write
+     * failure, not a migration failure, and is not marked.
      */
     private void applyPending(SchemaVersionMarker.Claim claim, ClaimHeartbeat heartbeat)
             throws DpException {
@@ -785,6 +1010,7 @@ public class SchemaMigrationRunner {
                     "applying schema migration version {}: {}",
                     migration.version(), migration.description());
             InitializationStatus.setMigrating(migration.version(), targetVersion);
+            SchemaVersionMarker.markApplying(database, claim, migration.version());
 
             try {
                 migration.apply(database, context);
@@ -839,7 +1065,9 @@ public class SchemaMigrationRunner {
             SchemaVersionMarker.MarkerState state,
             boolean stale,
             List<SchemaVersionMarker.OrphanedOperation> orphans,
-            String orphanCheckFailure) {
+            String orphanCheckFailure,
+            boolean foreignClaim,
+            boolean waitOnly) {
 
         final String waited = (claimWaitTimeoutMillis / 1000) + "s";
 
@@ -852,6 +1080,22 @@ public class SchemaMigrationRunner {
         final String prefix = "gave up waiting for the schema migration held by "
                 + describeHolder(state) + ": it has shown no sign of life for " + waited + ". ";
 
+        if (foreignClaim) {
+            return prefix + "The claim belongs to a build migrating to "
+                    + (state.claimTargetVersion() == null
+                            ? "a version it did not record, at or beyond this service's"
+                            : "schema version " + state.claimTargetVersion() + ", newer than this "
+                                    + "service's")
+                    + " (" + targetVersion + "), so this process does not take it over. It exits "
+                    + "and, restarted, waits again. Deploy a build of at least that schema version "
+                    + "to complete the migration; see doc/runbooks/schema-migration.md.";
+        }
+        if (waitOnly) {
+            return prefix + CFG_KEY_RUN_MIGRATIONS_ON_STARTUP + " is disabled, so this process "
+                    + "waits on a claim at its own schema version and does not take it over. If "
+                    + "no migration is running, the holder died before releasing; clear the claim "
+                    + "by hand, see doc/runbooks/schema-migration.md.";
+        }
         if (state.claimToken() == null) {
             return prefix + "The claim has no heartbeat: it was written by a service build that "
                     + "predates migration takeover (1.16.0 or earlier), so this process cannot tell "

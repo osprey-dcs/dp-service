@@ -1350,6 +1350,17 @@ complete. Shutting the SDK down first sent every one of those into a closed prov
 is idempotent (`handler = null`, plus `QueueHandlerBase`'s own `shutdownRequested` guard), so the
 JVM shutdown hook and `blockUntilShutdown()` cannot double-drain.
 
+**The SDK's own shutdown hook is disabled, and that is what makes the order hold on a `SIGTERM`.**
+The JVM runs every hook at once, so `AutoConfiguredOpenTelemetrySdk`'s hook closed the provider and
+the Prometheus endpoint at the signal, beside `stopServer()` and ahead of the drain it was ordering
+telemetry after. From #212 until #331's Task 9 measured it, the ordering above held only for a
+stop that was not a signal: on a `SIGTERM` during a drain the endpoint went down 0.17 s after the
+signal and the drain ran on for 17 s. `DpTelemetry.init()` calls `disableShutdownHook()`;
+`stopServer()`'s `shutdown()` is the only one and flushes the final export.
+`DpTelemetryPrometheusTest.testTelemetryIsShutDownOnlyByTheServerStop` scrapes from a hook in a
+child JVM. Log4j's hook does the same to logging and is not disabled, which is why a stop's last
+log lines are missing (`doc/running.md`).
+
 ### Instrumentation must never disturb the request it measures
 
 Recordings happen in a `finally` on the response path, after the client's response has gone out. An
@@ -1546,6 +1557,12 @@ binary cannot establish stops the service rather than being served from. Operato
   it. A crash between applying and recording the version re-runs it, as can the stuck-claim recovery.
   Since #292 it must also be safe late and concurrently, and comment its operations; see The
   migration claim is a lease, below.
+- **From v6 on, a migration's Javadoc also answers two questions about the previous build**
+  (#331, D8), and its release note repeats them: what a write from the previous build does if it
+  lands mid-migration (tolerated, or named as the reason every service must be stopped first),
+  and whether the previous build may serve the migration's partly applied state, which an
+  operator reads before removing `applyingVersion` to roll back. Silence means no. v1–v5 are not
+  annotated: their previous build never reads `applyingVersion`.
 - **Index changes are migration steps**, so `createMongoIndex*` stays purely additive. Reconciling
   live indexes against the declared set instead would drop an index an operator added deliberately.
   Migrations therefore run **after** collection init but **before** every `createMongoIndexes*()`
@@ -1763,7 +1780,8 @@ other call ends `UNAVAILABLE`. Operator documentation is `doc/running.md` (probe
 - **The anti-pattern changed shape.** Before, it was a process serving from an uninitialized
   handler. Now it is a process that is alive, bound and `NOT_SERVING` for ever, which a supervisor
   that does not probe readiness (every deployment outside Kubernetes) never notices.
-- **The lifecycle is one field under one lock**: `INITIALIZING`, `READY`, `FAILED`, `STOPPING`.
+- **The lifecycle is one field under one lock**: `INITIALIZING`, `READY`, `FAILED`, `STOPPING`,
+  and since #331 `SCHEMA_CHANGED` (terminal too; see Leaving Service When the Schema Changes).
   **`FAILED` is terminal**: `System.exit()` runs the shutdown hook, and `run()` chose the exit
   status from that field, so `stopServer()` must not overwrite it.
 - **The init thread's failure path depends on nothing that can fail.** The failure reaches
@@ -1807,7 +1825,8 @@ other call ends `UNAVAILABLE`. Operator documentation is `doc/running.md` (probe
   a service implementation whose handler is null. The health service is added unwrapped.
   `UNAVAILABLE`, not the usual OK response carrying an `ExceptionalResult`: it is what retry
   policies read as "retry later" and it needs no per-method response builder. The description
-  never names the migration's holder (a pid and host name); that is in the log.
+  never names the migration's holder (a pid and host name); that is in the log. It opens once and,
+  since #331, closes at most once, when the service leaves; it never reopens.
 - **The health service is `GrpcHealthService`, written by hand. Do not replace it with
   `io.grpc.protobuf.services.HealthStatusManager`.** That class is on the classpath and fails at
   first use: grpc-services 1.65.1 is protobuf 3.x generated code, and protobuf-java 4.27.2 has no
@@ -1835,14 +1854,98 @@ other call ends `UNAVAILABLE`. Operator documentation is `doc/running.md` (probe
   (`STARTING`, `MIGRATING`, `WAITING`) and the result of the startup orphaned-operation check; the
   gate's description and the gauges read it. It describes the database, not a server, so the
   reason `DpTelemetry` avoids statics does not apply.
-- **Four gauges, `dp.service` only**: `dp.service.ready`, `dp.service.init.elapsed`,
-  `dp.schema.migration.active`, `dp.schema.migration.takeover.enabled`. The last records nothing
-  while the check's result is unknown. They are registered after `DpTelemetry.init()` and closed
+- **Five gauges, `dp.service` only**: `dp.service.ready`, `dp.service.init.elapsed`,
+  `dp.schema.migration.active`, `dp.schema.migration.takeover.enabled`, and (#331)
+  `dp.schema.watch.read.age`. The last two record nothing while they have no value (the check's
+  result unknown; no watch running). They are registered after `DpTelemetry.init()` and closed
   before `DpTelemetry.shutdown()`.
 - **The integration tests still initialize synchronously** (`GrpcIntegrationServiceWrapperBase`).
   `GrpcServerBaseStartupTest` is the only test of the real `start()`. Its cases that assert ports
   are released run without `initForTest()`, because `DpTelemetry.init()` does nothing after it and
   no metrics port would have been bound.
+
+## Leaving Service When the Schema Changes (issue #331)
+
+A serving process re-reads the schema version marker every 5 s (`SchemaWatch`,
+`common/mongo/migration`) and leaves when the schema it was started against is being migrated or
+has changed. The startup check also waits on a claim at its own version, and the marker records
+each claim's target and each migration's start. Operator documentation is the runbook's "The rule"
+and "What a running service does when a migration starts" sections, plus "Rolling back". **This
+narrows the window for a previous build writing during a migration; it does not close it, and the
+rule to stop every service before a schema upgrade stands.** The invariants:
+
+- **The watch leaves on anything but an unclaimed marker at exactly this version with no
+  `applyingVersion`**: a claim (failed or not), an `applyingVersion`, a version above or below,
+  or no marker (`SchemaWatch.evaluate()`). A failed read changes nothing (a Mongo blip must not
+  restart every service at once); `dp.schema.watch.read.age` is how a blind watch shows. The first
+  read is immediate, because a claim can land between the startup check and `READY`.
+- **Leaving is an exit, not a closed gate.** `GrpcServerBase.leaveService()` (on the watch thread,
+  from `READY` only) moves to `SCHEMA_CHANGED`, closes the gate, puts health in its terminal
+  state, and calls `shutdownNow()`, which cancels every open call: the gate checks a call once,
+  and an ingestion stream never ends by itself. `run()` then drains (`finiService_()`) and exits
+  with status 4. Reopening would need a second copy of the startup wait here, and after a
+  migration to a newer version would be alive and `NOT_SERVING` for ever.
+- **The drain latch.** `leaveService()` creates `drainComplete`; `run()` counts it down after the
+  drain, in a `finally`; `stopServer()` in `SCHEMA_CHANGED` leaves the state, does not drain, and
+  waits on the latch before closing telemetry. A `SIGTERM` mid-drain would otherwise end the drain
+  (the JVM halts when the hooks return) and close the provider under it. **`System.exit()` called
+  while a `SIGTERM`'s hooks run blocks**, since the signal handler holds the shutdown lock, so such
+  a leave exits 143, not 4. Accepted; do not add a `Runtime.halt(4)`.
+- **The watch's start and stop are ordered by the lifecycle lock.** The init thread starts it and
+  publishes the field under the lock, only while `READY`, outside the `try` that classifies an
+  initialization failure (a watch that fails to start is logged, and the service serves
+  unwatched). `stopServer()` takes and nulls the field under the lock and stops it after releasing
+  it, before `finiService_()`. **`SchemaWatch.stop()` never interrupts** (it can be called while
+  the watch thread is inside `leaveService()`), is a no-op once the watch left by itself, and
+  otherwise waits up to 3 s for a read in progress.
+- **The read goes to `primary()` with a client-side timeout** (`MongoDatabase.withTimeout`, 2 s,
+  `@Alpha` in driver 5.4.0 and used at that one site). A lagging secondary could show a stale
+  claim and send every process out at once; a server-side `maxTimeMS` alone does not bound a read
+  on a dead connection, since the default socket timeout is infinite.
+- **The interval (5 s), read timeout, stop wait and claim quiet period (60 s) are constants,
+  coupled across builds.** A newer build's quiet period must outlast an older build's interval
+  plus its drain, and it cannot read an older deployment's configuration. The quiet period applies
+  after an ordinary claim with something to apply, not after a takeover; the test-seam runner
+  constructors default it to 0 and only the production constructor waits it.
+- **`claimTargetVersion` is who may hold the claim; no process takes over or releases a claim
+  aimed past its own target.** `takeOverClaim()`'s filter carries
+  `SchemaVersionMarker.mayBeHeldBy()` (target at or below this build's, or absent with the version
+  below it), in the filter because `recordApplied()` does not move the heartbeat and the version
+  can change between read and write. The waiter applies the same test first and does not attempt a
+  takeover the filter would refuse; that test comes **before** the takeover-cap refusal, whose
+  message would otherwise blame a newer build's history on this one. The "above the target" branch
+  of `migrateWithClaim()` is reachable only through a hand edit, and refuses **without releasing**.
+- **`applyingVersion` is what the data's state is, and only `recordApplied()` removes it.** Set by
+  `markApplying()` (holder-fenced, `matchedCount`-checked) before each `apply()`, removed in the
+  same update that records the version; a release, a failure mark, a takeover and the manual clear
+  all leave it. Unclaimed and above the target, startup refuses at once (finding 5's manual-clear
+  route); at or below the target a claim of this build resumes it; unclaimed at the target with
+  `applyingVersion <= target` is a corrupt marker and is refused.
+- **The startup order is load-bearing** (`establishSchema()`): newer version → refuse; unclaimed
+  `applyingVersion` above the target → refuse; current → return; at the target **with a claim** →
+  `migrateOrWait()`; below the target → the `runSchemaMigrationsOnStartup` refusal, then
+  `migrateOrWait()`; anything else → corrupt. The claim check precedes the disabled-migrations
+  refusal, or a claim at the target is refused as "requires migration" against a database already
+  at it. **Wait-only mode is used only when migrations are disabled**: with them enabled a claim at
+  the target must stay takeable, or a same-build holder that died before releasing is an outage
+  until the manual clear.
+- **The workers empty the queue before they exit, and the stop cancels what is still open so that
+  they can.** A `QueueHandlerBase` worker exits on shutdown only after a poll returns no job, so a
+  queued (for ingestion, acknowledged) job and a thread blocked in `enqueueJob` are served; the
+  idle teardown bound is still `POLL_TIMEOUT_MILLIS`, and `fini()`'s two 10 s waits stay the outer
+  bound. `stopServer()` cancels calls still open after its 30 s wait (`shutdownNow()`, then up to
+  5 s) before draining, since a producer streaming into the queue would otherwise keep it full
+  until `fini()` interrupted the workers. The resulting stop takes up to ~56 s with a call open;
+  `doc/running.md` recommends a 90 s grace period with the arithmetic.
+- **The integration tests never start a watch, and must not.** `GrpcIntegrationServiceWrapperBase`
+  does not call `start()`, and `MongoTestClient.init()` empties `dp-test` between tests: a watch
+  there would see the marker vanish and exit the test JVM. The runner still registers its database
+  (`SchemaWatch.register()`, static, last registration wins, cleared by the server before
+  `initService_()`); a test that asserts on the registration clears it in `setUp`, because the test
+  client's own init registers. `GrpcServerBaseStartupTest` drives the watch through the overridable
+  `startSchemaWatch()` and a fake marker source.
+- **`InitializationStatus.SCHEMA_CHANGED` is terminal for the process**, so it leaks between tests:
+  every test that drives a leave calls `resetForTest()` in its tear-down.
 
 ## Releases
 

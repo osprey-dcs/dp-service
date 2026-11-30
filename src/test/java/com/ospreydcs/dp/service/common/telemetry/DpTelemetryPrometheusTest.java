@@ -8,6 +8,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -15,6 +16,7 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -190,6 +192,57 @@ public class DpTelemetryPrometheusTest {
         } catch (IOException expected) {
             // nothing is listening on the second port, which is the point
         }
+    }
+
+    private static final String SCRAPE_IN_HOOK_OK = "scrape in the hook: ok";
+    private static final String SCRAPE_IN_HOOK_FAILED = "scrape in the hook: failed";
+
+    /**
+     * Run in a JVM of its own, standing in for {@code GrpcServerBase}: initializes telemetry,
+     * registers a hook that, like {@code stopServer()}, works for a while before shutting
+     * telemetry down, and exits. The hook scrapes the endpoint after that work and prints whether
+     * it answered.
+     */
+    public static class ScrapeDuringShutdown {
+        public static void main(String[] args) throws Exception {
+            final int port = Integer.parseInt(args[0]);
+            DpTelemetry.init(SERVICE_NAME, port);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    Thread.sleep(1_000); // the drain
+                    scrape(port);
+                    System.out.println(SCRAPE_IN_HOOK_OK);
+                } catch (Throwable throwable) {
+                    System.out.println(SCRAPE_IN_HOOK_FAILED + " " + throwable);
+                } finally {
+                    DpTelemetry.shutdown();
+                }
+            }));
+            System.exit(0);
+        }
+    }
+
+    @Test
+    public void testTelemetryIsShutDownOnlyByTheServerStop() throws Exception {
+
+        // The JVM runs every shutdown hook at once. With the SDK's own hook registered, it closed
+        // the provider, and the endpoint with it, while stopServer() was still draining the
+        // handler: measured on a SIGTERM during a drain, the endpoint went down 0.17 s after the
+        // signal and the drain ran on for 17 s (issue #331, Task 9). Every measurement the drain
+        // recorded went into a closed provider.
+        final String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+        final Process process = new ProcessBuilder(
+                java, "-cp", System.getProperty("java.class.path"),
+                ScrapeDuringShutdown.class.getName(), String.valueOf(freePort()))
+                .redirectErrorStream(true)
+                .start();
+        final String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue("the child JVM did not exit", process.waitFor(60, TimeUnit.SECONDS));
+
+        assertEquals("child JVM output: " + output, 0, process.exitValue());
+        assertTrue(
+                "telemetry was shut down before the server's own stop reached it: " + output,
+                output.contains(SCRAPE_IN_HOOK_OK));
     }
 
     /** Renders a boundary the way the Prometheus exporter does, for the {@code le} match. */

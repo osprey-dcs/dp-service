@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -98,6 +99,7 @@ public class SchemaMigrationRunnerTest {
         adminDatabase = testClient.adminDatabase();
         markerCollection = SchemaVersionMarker.collection(database);
         clearAll();
+        SchemaWatch.clear();
     }
 
     /**
@@ -109,6 +111,7 @@ public class SchemaMigrationRunnerTest {
      */
     @After
     public void tearDown() {
+        SchemaWatch.clear();
         clearAll();
         testClient.fini();
     }
@@ -244,6 +247,55 @@ public class SchemaMigrationRunnerTest {
                     "message should name both versions so an operator can act: " + ex.getMessage(),
                     ex.getMessage().contains("5") && ex.getMessage().contains("newer"));
         }
+    }
+
+    // ------------------------------------------------------------------
+    // registration for the schema watch (#331)
+    // ------------------------------------------------------------------
+
+    private void assertRegistered(String path) {
+        assertTrue(path + ": the verified database must be registered for the schema watch",
+                SchemaWatch.verifiedDatabase() == database);
+        SchemaWatch.clear();
+    }
+
+    private void assertNotRegistered(String path, Migration migration, int target) {
+        try {
+            new SchemaMigrationRunner(database, adminDatabase, List.of(migration), target).run();
+            fail(path + ": expected a refusal");
+        } catch (DpException expected) {
+            // refused, as the test arranged
+        }
+        assertNull(path + ": a failed check must register nothing", SchemaWatch.verifiedDatabase());
+    }
+
+    @Test
+    public void testDatabaseIsRegisteredOnEverySuccessfulPathAndNoFailingOne() throws DpException {
+
+        // fresh stamp
+        new SchemaMigrationRunner(database, adminDatabase, List.of(new RecordingMigration(1)), 1).run();
+        assertRegistered("fresh");
+
+        // current
+        new SchemaMigrationRunner(database, adminDatabase, List.of(new RecordingMigration(1)), 1).run();
+        assertRegistered("current");
+
+        // migrated (the waited path is in SchemaMigrationLeaseTest)
+        clearAll();
+        seedData();
+        new SchemaMigrationRunner(database, adminDatabase, List.of(new RecordingMigration(1)), 1).run();
+        assertRegistered("migrated");
+
+        // newer than this build
+        clearAll();
+        seedData();
+        SchemaVersionMarker.stampFresh(database, 5);
+        assertNotRegistered("newer", new RecordingMigration(1), 1);
+
+        // a failed migration
+        clearAll();
+        seedData();
+        assertNotRegistered("failed", new FailingMigration(), 1);
     }
 
     // ------------------------------------------------------------------

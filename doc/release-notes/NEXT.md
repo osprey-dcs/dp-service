@@ -26,6 +26,7 @@ person cutting the release has any reason to re-read.
 - [Empty `querySamplesStream` results honor flow control (Issue #324)](#empty-querysamplesstream-results-honor-flow-control-issue-324)
 - [An interrupted schema migration recovers by itself (Issue #292)](#an-interrupted-schema-migration-recovers-by-itself-issue-292)
 - [Services bind their port before initializing, and serve gRPC health (Issue #293)](#services-bind-their-port-before-initializing-and-serve-grpc-health-issue-293)
+- [A serving service leaves when the schema is being migrated (Issue #331)](#a-serving-service-leaves-when-the-schema-is-being-migrated-issue-331)
 - [Cutting the release](#cutting-the-release)
 
 ---
@@ -455,6 +456,92 @@ restart the migrating pod.
 `dp.schema.migration.takeover.enabled`, all by `dp.service`; see
 [metrics.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/metrics.md#startup-and-schema-migration-metrics-all-services).
 Calls refused during initialization appear in gRPC's own metrics with `grpc_status="UNAVAILABLE"`.
+
+No new configuration, no dp-grpc change, no schema version change.
+
+---
+
+## A serving service leaves when the schema is being migrated (Issue #331)
+
+**The rule is unchanged, and this section repeats it: stop every service, of every build, before
+an upgrade that changes the schema, and start only the new build.** What follows is a safety net
+for when that was not done. It narrows the window in which an old process writes during a
+migration; it does not close it.
+
+A service checked the database's schema version only when it started. One already serving when
+another process began a migration went on reading and writing through the whole migration, and
+under a Kubernetes `RollingUpdate` that is the normal case: the old pod serves until the new one is
+ready, which is after the migration.
+
+Every service that uses MongoDB now reads the schema version marker every five seconds while it
+serves. When it sees a migration claim, a migration started and not completed, a schema version
+other than its own, or no marker, it **leaves service**: it reports `NOT_SERVING`, cancels every
+open call (ingestion streams included), drains its request handler, and **exits with status 4**.
+Restarted, it waits `NOT_SERVING` for the migration, serves again if the schema is still its own,
+and otherwise refuses with status 1. The migrating process waits one minute after it claims,
+before it changes any data, so that the running services have left first. Details are in the
+[runbook](https://github.com/osprey-dcs/dp-service/blob/main/doc/runbooks/schema-migration.md#what-a-running-service-does-when-a-migration-starts).
+
+**Protection begins one upgrade after this release.** The watch must be in the build being
+upgraded *from*. Upgrading to this release from 1.16.0 or an earlier build is not protected by it,
+and neither is a schema-changing migration released together with it: stop every service for that
+upgrade.
+
+### Fixes
+
+- **An older build no longer takes over, and releases, a newer build's abandoned migration.** The
+  takeover described under #292 above did not look at whose migration it was taking over. A
+  service of an older build waiting on a newer build's migration that had died partway took the
+  claim over, found nothing of its own to apply, released it, and served data partly migrated to
+  the newer schema. A claim now records its holder's target schema version
+  (`claimTargetVersion`), and no service takes over or releases a claim aimed past its own version.
+- **A service starting at the current schema version now waits on a migration claim**, where it
+  used to read the version as current and serve beside a newer build's migration.
+- **A stopping service no longer loses the request it had queued.** A request waiting in a
+  handler's queue when it stopped was abandoned. For the ingestion service that is a request it
+  had already acknowledged. The handler now runs what is queued before it stops, and a stop cancels
+  calls still open after its 30-second wait, so that the queue stops filling. A request still being
+  handled ten seconds into the drain is still interrupted, and one in flight on a call that is
+  cancelled is still lost.
+- **A `SIGTERM` no longer closes the metrics endpoint before the service has drained.** The
+  OpenTelemetry SDK's own shutdown hook closed it as soon as the signal arrived, so the
+  measurements the draining requests recorded were lost, and the endpoint stopped answering
+  while the process was still at work. It now closes once the drain is done, just before the
+  process exits.
+
+### Behavior changes
+
+- **During a rolling update or a one-service upgrade across a schema change, the old build is out
+  of service for the whole migration**, which on a large archive is hours. Before, it went on
+  serving, unsafely, until it was replaced, and the upgrade looked as if it had no downtime. Plan
+  such an upgrade as an outage.
+- **The previous build can no longer be started once a migration has begun changing data.** The
+  marker records the migration being applied (`applyingVersion`), and the manual clear does not
+  remove it; a build below that version refuses to start, where before it served data partway into
+  the newer schema. The ways forward are to fix forward, to restore a backup, or, where the
+  migration's own note says the previous build may serve its partial state, to remove the field by
+  hand; every service stopped first in each case. A migration that failed during the one-minute
+  quiet period after an ordinary claim changed nothing and rolls back as before; after a takeover
+  there is no quiet period. See
+  [Rolling back](https://github.com/osprey-dcs/dp-service/blob/main/doc/runbooks/schema-migration.md#rolling-back).
+- **A stop cancels calls still open after 30 seconds**, where it used to leave them open while the
+  handler stopped. An ingestion producer sees its stream end with `CANCELLED`. A request the
+  service persisted and whose acknowledgement the producer did not receive fails with a duplicate
+  key if the producer resends it after the restart.
+- **Set `terminationGracePeriodSeconds: 90`**, up from the 60 suggested under #293: with a call
+  open, a stop now takes up to about 56 seconds. The arithmetic is in
+  [running.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/running.md#kubernetes-probes).
+- **A service with `MongoClient.runSchemaMigrationsOnStartup` disabled** waits on a claim at its
+  own schema version rather than refusing it as "requires migration", and never takes it over; a
+  dead holder's claim then needs the manual clear, which now also unsets `claimTargetVersion`.
+- **New exit status 4**, and a leave interrupted by a `SIGTERM` exits with the signal's 143. See
+  [running.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/running.md#exit-statuses).
+
+### New metric
+
+`dp.schema.watch.read.age` (`dp_schema_watch_read_age_seconds`), by `dp.service`: seconds since a
+serving process last read the schema version marker. Alert when it exceeds a minute; see
+[metrics.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/metrics.md#startup-and-schema-migration-metrics-all-services).
 
 No new configuration, no dp-grpc change, no schema version change.
 
