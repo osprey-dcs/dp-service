@@ -6,9 +6,33 @@ version, what each startup failure means, and how to recover from an interrupted
 
 Implemented under [issue #254](https://github.com/osprey-dcs/dp-service/issues/254); the takeover of
 a migration whose process has gone away under
-[issue #292](https://github.com/osprey-dcs/dp-service/issues/292). To rehearse
+[issue #292](https://github.com/osprey-dcs/dp-service/issues/292); running services leaving when a
+migration starts under [issue #331](https://github.com/osprey-dcs/dp-service/issues/331). To rehearse
 the migrations against a copy of a production database before upgrading it, see
 [schema-migration-rehearsal.md](schema-migration-rehearsal.md).
+
+---
+
+## The rule: stop every service before an upgrade that changes the schema
+
+**Stop every service, of every build, before upgrading to a release that changes the schema, and
+start only the new build.** This holds whatever the services do on their own. A release note says
+when a release changes the schema; the steps are under
+[Upgrading to a release that changes the schema](#upgrading-to-a-release-that-changes-the-schema).
+
+From the release that carries #331, a service that is serving when another process starts a
+migration notices within a few seconds and leaves service (see
+[What a running service does when a migration starts](#what-a-running-service-does-when-a-migration-starts)).
+That is a safety net for when the rule was not followed. It is not a way to upgrade without
+stopping, because it leaves windows in which a write from a previous build can still land during a
+migration:
+
+- a process partitioned from MongoDB, paused, or otherwise slower than the migration's one-minute
+  quiet period to see the claim and drain;
+- a drain that runs past its first ten seconds (a request still being handled then is interrupted);
+- every 1.16.0 process, and every process of a build released before #331: they do not watch;
+- an instance nobody knew was running against the database. This is the one the rule exists to
+  catch, and the safety net cannot see it.
 
 ---
 
@@ -57,13 +81,28 @@ While a migration is running the document also carries the claim of the process 
   claimToken: "6f1c...",               // identifies this claim; changes on every takeover
   heartbeatSeq: Long("42"),            // incremented every 10 s while the process is alive
   migratingHeartbeat: ISODate("..."),  // server time of the last heartbeat
-  takeoverCount: 0                     // takeovers since the version last advanced
+  takeoverCount: 0,                    // takeovers since the version last advanced
+  claimTargetVersion: 6                // the schema version the holder migrates to
 }
 ```
 
 `migratingHeartbeat` is the field to read: a value within the last few seconds means the migrating
 process is alive. A claim with **no** `claimToken` was written by 1.16.0 or earlier, which has no
-heartbeat.
+heartbeat. A claim with no `claimTargetVersion` was written by a build released before #331.
+
+While a migration is being applied the marker also carries the version being applied:
+
+```js
+{
+  applyingVersion: 6                   // migration 6 was started and has not been recorded
+}
+```
+
+`applyingVersion` is written before a migration's first change to the data and removed by the same
+write that records the migration's version. **Nothing else removes it**: not a release of the
+claim, not a failure, not a takeover, and not the manual clear. So a migration left partway is
+visible on the marker until a process completes it. A service whose schema version is below
+`applyingVersion` will not serve the database; see [Rolling back](#rolling-back).
 
 A migration that **failed** leaves its claim in place with three more fields, and stays that way
 until an operator clears it:
@@ -88,12 +127,20 @@ version. Most releases change no schema, so the two move at different rates.
 | absent | empty | Fresh install. Stamped at the current version; nothing runs. |
 | absent | has data | Predates this mechanism. Treated as version 0 and fully migrated. |
 | present, version < binary | — | Pending migrations applied in order. |
-| present, version == binary | — | Nothing to do. |
+| present, version == binary, not migrating, no `applyingVersion` | — | Nothing to do. |
+| present, version == binary, `migrating: true` | — | A newer build's migration, or a holder of this build that died before releasing. Waits; takes over only a claim of this build or an older one (see below). |
+| present, not migrating, `applyingVersion` > binary | — | **Refuses to start** at once: a newer build's migration was started and not completed. See [Rolling back](#rolling-back). |
+| present, version == binary, not migrating, `applyingVersion` <= binary | — | **Refuses to start**: an inconsistent marker that no service writes. |
 | present, version > binary | — | **Refuses to start.** |
 | present, `migrating: true`, heartbeat moving | — | Waits for the holder for as long as the heartbeat keeps moving, then proceeds. |
 | present, `migrating: true`, heartbeat stopped for 60 s | — | Takes the migration over and resumes from the recorded version (see [A migration whose process has gone away](#a-migration-whose-process-has-gone-away)). |
 | present, `migrating: true`, `migrationFailed: true` | — | **Refuses to start** at once. |
 | present, `migrating: true`, no `claimToken` | — | A 1.16.0 claim. Waits, then fails after 5 minutes; never taken over. |
+| present, `migrating: true`, `claimTargetVersion` > binary (or absent, at or above the binary's version) | — | A newer build's claim. Waits while it shows a sign of life; **never** takes it over or releases it. |
+
+**A service never takes over or releases a claim aimed past its own schema version.** Before #331
+an older build could take over a newer build's abandoned migration, find nothing of its own to
+apply, release the claim, and serve data partly migrated to the newer schema.
 
 **All of this happens after the service has bound its gRPC port**
 ([#293](https://github.com/osprey-dcs/dp-service/issues/293)). A service that is migrating, or
@@ -158,6 +205,21 @@ If the message ends *"The failure could NOT be recorded on the marker"*, the wri
 claim failed too, most likely in the same outage. That claim is not marked, so it reads as
 abandoned and a starting process will take it over and run the migration again, at most three
 times.
+
+### "schema migration version N, newer than this service supports (M), was started on this database and not completed"
+
+A build of schema version N (or later) started migration N and did not finish it: it failed, was
+abandoned, or was stopped, and its claim was then released or cleared. The data may be partway
+into a schema this build does not know, so it will not serve it. Deploy a build of at least
+schema version N to resume the migration, or see [Rolling back](#rolling-back).
+
+### "the schema version marker is inconsistent: it is at version N, not claimed, and records migration version M as started"
+
+No service writes this state: `applyingVersion` at or below the recorded version on an unclaimed
+marker. It follows a hand edit or a partial restore of `serviceMetadata`. Find out which of the
+two is right (was migration M applied to the data or not?) and repair the marker by hand, with
+every service stopped. If M was applied, remove `applyingVersion`; if not, set `version` below M
+and leave `applyingVersion` for the next start to resume.
 
 ### "gave up waiting for the schema migration held by ...: it has shown no sign of life for 300s"
 
@@ -231,6 +293,21 @@ process each time, and another attempt would meet it again:
 
 **Fix:** find and remove the cause first (the previous pods' exit reasons and logs say which), then
 clear the claim (below) and restart. Clearing resets the count.
+
+### "... The claim belongs to a build migrating to schema version N, newer than this service's"
+
+A service of an older build waited on a newer build's claim that showed no sign of life for five
+minutes. It does not take that claim over, so it exits; restarted, it waits again, `NOT_SERVING`
+throughout. Deploy the newer build, which takes the claim over and completes the migration, or
+roll back as described under [Rolling back](#rolling-back).
+
+### "... is disabled, so this process waits on a claim at its own schema version and does not take it over"
+
+With `MongoClient.runSchemaMigrationsOnStartup` disabled, a service never claims and never takes
+over. A claim at its own schema version is therefore waited on, and if its holder died (a process
+of this build that recorded its last migration and stopped before releasing), nothing clears it.
+[Clear the claim](#clearing-a-stuck-migration-claim) by hand. With migrations enabled the same
+claim is taken over after a minute and released.
 
 ### "... requires migration to N, but MongoClient.runSchemaMigrationsOnStartup is disabled"
 
@@ -338,10 +415,15 @@ grant is found then and not when a claim is stuck.
 
 ## Clearing a stuck migration claim
 
-Needed after a failed migration, at the takeover cap, for a claim left by a 1.16.0 process, and on
-a sharded deployment without the `inprog` privilege. An abandoned claim otherwise clears itself.
+Needed after a failed migration, at the takeover cap, for a claim left by a 1.16.0 process, on
+a sharded deployment without the `inprog` privilege, and, with migrations disabled, for a claim at
+the services' own version whose holder died. An abandoned claim otherwise clears itself.
 
-**First confirm no migration is running.** The holder must be gone (`migratingHeartbeat` not
+**First stop every service.** A service of an older build waiting on the claim serves the moment it
+reads the claim clear, if nothing else stops it; a service of the claim's own build claims the
+migration afresh.
+
+**Then confirm no migration is running.** The holder must be gone (`migratingHeartbeat` not
 advancing over 30 seconds, or for a 1.16.0 claim the named host not running), and no operation of
 a previous holder may still be running on the server:
 
@@ -372,13 +454,17 @@ db.serviceMetadata.updateOne(
     $unset: {
       migratingSince: "", migratingHost: "",
       claimToken: "", heartbeatSeq: "", migratingHeartbeat: "", takeoverCount: "",
+      claimTargetVersion: "",
       migrationFailed: "", migrationFailedVersion: "", migrationFailedMessage: ""
     }
   }
 )
 ```
 
-Unset every field, as shown. (The command in the 1.16.0 version of this document unset only the
+Unset every field, as shown, **and leave `applyingVersion` alone.** It records that a migration
+was started and not completed, which stays true after the claim is cleared; a build of that
+migration's version or later resumes it and removes the field. Removing it by hand is part of a
+rollback, under [Rolling back](#rolling-back), and nothing else. (The command in the 1.16.0 version of this document unset only the
 first two. A marker cleared that way is still claimed correctly by this build, which removes the
 rest itself.)
 
@@ -399,6 +485,80 @@ Every migration is also individually idempotent, so re-running one that had alre
 was used. It finds its claim gone at its next write to the marker and exits with *"the migration claim was cleared or released while this process held
 it"*. The operation it had already sent keeps running on the server. A 1.16.0 process is not
 stopped this way; it carries on and records its versions.
+
+---
+
+## What a running service does when a migration starts
+
+From the release that carries #331, every service that uses MongoDB reads the schema version
+marker every five seconds while it serves, the first time as soon as it is ready. It **leaves
+service** when the marker shows a migration claim, an `applyingVersion`, a version other than its
+own, or no marker at all:
+
+1. it logs the reason at `error` (`leaving service: ...`), reports `NOT_SERVING` on every health
+   name (`liveness` included), and refuses new calls with `UNAVAILABLE`;
+2. it cancels every open call, ingestion streams included: a producer sees its stream end with
+   `CANCELLED`;
+3. it drains its request handler: requests already queued or running are completed, within ten
+   seconds, after which anything still running is interrupted;
+4. it exits with **status 4**.
+
+Restarted, it goes through the startup check: it waits `NOT_SERVING` while the migration runs,
+serves again if the claim is released at its own version, and refuses (status 1) once the version
+has passed its own or a newer migration is recorded as started. Under Kubernetes the old pod
+restarts in place, reports `NOT_SERVING`, and is replaced when the rollout completes. That is the
+expected end state: that build cannot serve that schema.
+
+A read of the marker that fails (MongoDB unreachable, an election) changes nothing; it is logged at
+`warn`, and `dp_schema_watch_read_age_seconds` shows how long the watch has been blind
+([metrics.md](../metrics.md#startup-and-schema-migration-metrics-all-services)).
+
+**The migrating process waits a minute first.** After it claims an unclaimed marker, and before its
+first change to the data, it waits 60 seconds with its heartbeat running, reporting
+`dp_schema_migration_active` 1. That is the time a running service needs to see the claim and
+drain. It does not wait after taking over an abandoned claim, which follows at least a minute
+without a heartbeat anyway.
+
+**What this does to availability.** With these services running, a rolling update across a schema
+change takes the old build out of service at the claim, for the whole migration, which on a large
+archive is hours. Upgrading one service across a schema change while the others run does the same
+to the others. Before #331 the old processes went on serving, unsafely, until they were replaced;
+the upgrade looked as if it had no downtime. Both outcomes are correct now, since no process can
+safely serve the database during the migration, but they are an outage, so plan the upgrade as
+one: [stop everything](#the-rule-stop-every-service-before-an-upgrade-that-changes-the-schema).
+
+---
+
+## Rolling back
+
+**Once a migration has started, the previous build will not start against the database.** The
+marker's `applyingVersion` names the migration that was started and not completed, and a build
+whose schema version is below it refuses, whether or not the claim was released or cleared. Before
+#331 the previous build served the partly migrated data instead.
+
+A migration that failed or was abandoned **during its one-minute quiet period** has changed nothing
+and left no `applyingVersion`: [clear the claim](#clearing-a-stuck-migration-claim) and start the
+previous build.
+
+Otherwise there are three ways forward. **Stop every service first in each case.**
+
+- **Fix forward.** Deploy the new build, or a corrected one. It resumes the migration from the
+  recorded version (every migration may be re-run) and removes `applyingVersion` when it records it.
+- **Restore** the database from a backup taken at the previous version, then remove
+  `applyingVersion` if the restored marker carries one, and start the previous build.
+- **Remove `applyingVersion` by hand and start the previous build**, only when the migration's own
+  documentation (its release note and its note in [Migration history](#migration-history)) says
+  the previous build may serve its partly applied state. An additive migration, one that seeds a
+  new collection or adds a field the previous build ignores, can say so; one that rewrites or
+  removes what the previous build reads cannot. A migration that says nothing about it is a no.
+
+```js
+db.serviceMetadata.updateOne({_id: "schemaVersion"}, {$unset: {applyingVersion: ""}})
+```
+
+A migration started by 1.16.0, or by any build released before #331, records no
+`applyingVersion`, and a partial one is invisible; another reason
+[the rule](#the-rule-stop-every-service-before-an-upgrade-that-changes-the-schema) is not optional.
 
 ---
 
@@ -432,12 +592,15 @@ A release note says when a release changes the schema. For one that does, on Kub
 Outside Kubernetes the steps are the same: stop all the service processes, start the new ones,
 and wait for each to log `service ready`.
 
-**Step 2 is the rule, and a rollout strategy does not replace it.** `strategy: Recreate` stops the
+**Step 2 is [the rule](#the-rule-stop-every-service-before-an-upgrade-that-changes-the-schema),
+and neither a rollout strategy nor #331's safety net replaces it.** `strategy: Recreate` stops the
 old pods of one Deployment before starting its new ones, but each service is its own Deployment:
 the new pod of one service claims the migration while the old pods of the other three are still
 serving. A `RollingUpdate` is worse, since it keeps even the same service's old pod serving until
 the new one is ready, which is after the migration. An old ingestion process that writes a bucket
-after migration v5 has seeded `pvStats` leaves that bucket invisible to queries.
+after migration v5 has seeded `pvStats` leaves that bucket invisible to queries. Services of a
+build carrying #331 leave service when the claim appears, which narrows that window without
+closing it.
 
 ## Concurrent startup
 
@@ -451,10 +614,13 @@ current. No coordination between service processes is needed, and their start or
 not matter. If the process that won goes away, one of the others takes the migration over (see
 [A migration whose process has gone away](#a-migration-whose-process-has-gone-away)).
 
-A migration holds no database-wide lock. Services that have not yet completed startup are not serving,
-but any process already running against the database continues to read and write during the migration.
-**Stop the services before a major upgrade** rather than relying on the claim to protect in-flight
-traffic — it protects against two concurrent *migrations*, not against a service reading through one.
+A migration holds no database-wide lock. Services that have not yet completed startup are not
+serving. A service already serving leaves when it sees the claim, if it is of a build carrying #331
+([What a running service does](#what-a-running-service-does-when-a-migration-starts)); an older one
+goes on reading and writing through the migration. **Stop the services before an upgrade that
+changes the schema** rather than relying on either: the claim protects against two concurrent
+*migrations*, and the watch narrows, but does not close, the window for a service writing through
+one.
 
 ---
 
@@ -677,8 +843,13 @@ process caches a per-PV watermark and skips writes the collection would then no 
    is long and survives its client: a migration that needs one needs its own design for this
    first.
 6. Add it to `SchemaMigrationRunner.MIGRATIONS` and bump `SCHEMA_VERSION`.
-7. Add a test covering the change, the no-op case, and applying it twice.
-8. Add a row to the history table above.
+7. **Say what the previous build does around it** (#331), in the Javadoc and again in the release
+   note: what a write from the previous build does if it lands during the migration (tolerated, or
+   the reason the release note insists every service is stopped first), and whether the previous
+   build may serve the migration's partly applied state, which an operator reads before
+   [rolling back](#rolling-back) by removing `applyingVersion`. Silence means no.
+8. Add a test covering the change, the no-op case, and applying it twice.
+9. Add a row to the history table above.
 
 Index drops belong in migrations rather than in a startup reconciliation pass. Reconciliation would
 drop an index an operator added deliberately for an ad-hoc query, with no record of what was removed.

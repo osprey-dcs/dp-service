@@ -833,6 +833,33 @@ If (1) shows that a cancelled stream's requests already in flight on the gRPC th
 enqueued after the drain has finished, D2 also needs a handler-side refusal. Record it as a
 departure.
 
+## Implementation notes
+
+Departures from the plan as merged, made during implementation. None changes a decision.
+
+- **Seam names.** Task 5's `schemaWatchSource()` is `GrpcServerBase.startSchemaWatch(Consumer<String>)`,
+  which returns the started watch (or null); the test overrides it. Task 3's `Supplier<MarkerState>`
+  is `SchemaWatch.MarkerSource`, a functional interface whose `read()` throws `DpException`, so the
+  production source is `SchemaVersionMarker.read()` on the watch view unchanged.
+- **Three more test seams** the plan's tests needed: `GrpcServerBase.terminationTimeoutMillis()`
+  (the "shortened wait through the test seam" of Task 7), `GrpcServerBase.beforeSchemaWatchStart()`
+  (a no-op hook between `READY` and the watch start, so the test can make a stop win that race),
+  and `SchemaMigrationRunner.applyMigrationsOnStartup()` (the configuration is read once per JVM,
+  so the wait-only tests could not otherwise disable migrations).
+- **Marker signatures.** `claimForMigration()` and `takeOverClaim()` take the target as a parameter
+  after the observed version / sequence. The filter's condition is `SchemaVersionMarker.mayBeHeldBy()`,
+  with an overload over a read `MarkerState` that the waiter uses for its own test (D5).
+- **`migrateOrWait()` also refuses inside the loop** the two unclaimed states D4 refuses at entry
+  (`applyingVersion` above the target; at the target with `applyingVersion` at or below it), since
+  a release can produce them while a process waits. In wait-only mode an unclaimed marker below the
+  target, which only a rewind produces, gets the `runSchemaMigrationsOnStartup` refusal.
+- **The quiet period is skipped when there is nothing to apply**, and sets `InitializationStatus`
+  to `MIGRATING` at the first pending version.
+- **D7's premise that `finiService_()` closes the client is not so**: `MongoClientBase.fini()`
+  closes nothing. Stopping the watch first is kept; it costs nothing and does not depend on that.
+- **`stop()` from the watch thread** marks the watch stopped and returns, rather than doing nothing,
+  so that a tick in progress does not reschedule.
+
 ## Out of scope
 
 - A standalone migration entry point (Kubernetes Job or Helm hook), as in #293's out-of-scope list.
