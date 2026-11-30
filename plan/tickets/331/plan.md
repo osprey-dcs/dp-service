@@ -860,6 +860,50 @@ Departures from the plan as merged, made during implementation. None changes a d
 - **`stop()` from the watch thread** marks the watch stopped and returns, rather than doing nothing,
   so that a tick in progress does not reschedule.
 
+## Task 9 results
+
+Measured 2026-11-30 with the shaded jar built from this branch, JDK 21, against a throwaway
+`mongo:8.0` (standalone), with an ingestion service and a producer sending one single-sample
+request every 100 ms over `ingestDataBidiStream`.
+
+1. **Leave on a claim.** A newer-build claim (`claimTargetVersion: 6`) written with `mongosh` 4 s
+   into the stream. The watch saw it 2.9 s later (one interval); the producer's stream ended
+   `CANCELLED` (`RST_STREAM ... CANCEL`) at the same moment; the process exited **4** 1.06 s after
+   the claim was seen. 64 requests sent, 64 acknowledged, **all 64 persisted**; none lost, and the
+   process exited, so no thread was left in `enqueueJob`. The restart waited `NOT_SERVING`
+   (`liveness` `SERVING`), logged that it would not take the newer build's claim over, and served
+   within a second of the claim being released at version 5.
+2. **Resend after the restart.** Resending four requests the drain had persisted: each got an
+   ordinary **`ACK`** (ingestion acknowledges on enqueue), and the duplicate key (`E11000` on
+   `buckets._id`) appears only in the service log and the request status. A producer does not see
+   it on the stream. Finding 8 holds; the out-of-scope item stands.
+3. **Not measured**: the `querySamplesStream` and export drain. The integration tests cover a
+   cancelled stream's dispatch; the export's interruption at 10 s follows from `fini()` unchanged.
+4. **Not measured**: a `SIGTERM` during a slow leave drain. The ordering is pinned by
+   `testStopDuringTheDrainWaitsForItBeforeShuttingTelemetryDown`; the 143 status was measured on
+   JDK 21 with a minimal program during planning (D2) and is what (5) and (7) show for a plain stop.
+5. **`SIGTERM` with a producer still streaming.** Exit **143** after **30.6 s**: the stream ended
+   `CANCELLED` at 30.0 s, after the termination wait. 316 sent, 316 acknowledged, **all 316
+   persisted**; before #331 the one queued request was lost on every stop. One departure in what an
+   operator sees: the "calls still open ... cancelling them" `warn` and the handler's "fini
+   completed" lines are **not in the log**, because Log4j's own shutdown hook stops logging when a
+   `SIGTERM` arrives. Only the hook's `System.err` lines survive. The behavior is as designed; the
+   log line cannot be relied on.
+6. **A stale newer-build claim, then the manual clear.** A claim with `claimTargetVersion: 6`,
+   `applyingVersion: 6` and a heartbeat that never moved. After 80 s (past the 60 s staleness) the
+   service of target 5 had not taken it over (`takeoverCount` 0, token unchanged) and had logged
+   that the claim targets version 6. After the manual clear, which leaves `applyingVersion`, it
+   refused at once with "schema migration version 6, newer than this service supports (5), was
+   started on this database and not completed" and exited **1**.
+7. **A paused server.** `docker pause` on the container: each watch read failed with the driver's
+   client-side "Operation exceeded the timeout limit"; one `warn` with its trace, the service did
+   not leave, and `dp_schema_watch_read_age_seconds` went from 0.05 to 20.1 over 20 s. A `SIGTERM`
+   while paused exited 143 in **1.6 s**: the stop did not wait on the watch past its bound.
+8. The full `SIGTERM` time of (5) was 30.6 s with the drain finding an empty queue, inside the 90 s
+   recommendation; the 56 s figure is the bound when `fini()`'s waits are used in full.
+
+No departure changes D2: no request was enqueued after the drain finished.
+
 ## Out of scope
 
 - A standalone migration entry point (Kubernetes Job or Helm hook), as in #293's out-of-scope list.
