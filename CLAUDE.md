@@ -1944,6 +1944,12 @@ rule to stop every service before a schema upgrade stands.** The invariants:
   `initService_()`); a test that asserts on the registration clears it in `setUp`, because the test
   client's own init registers. `GrpcServerBaseStartupTest` drives the watch through the overridable
   `startSchemaWatch()` and a fake marker source.
+- **A test orders a cancellation against the drain by the server's termination, not by the
+  service's cancel callback.** gRPC runs `setOnCancelHandler`'s callback on the server's executor,
+  and `awaitTermination()` does not wait for it, so the callback can be delivered after
+  `finiService_()` has returned. `GrpcServerBaseStartupTest` asserted that order and failed twice
+  on CI in its first day. `TestServer.terminatedAtFini` reads `isServerTerminated()` when the drain
+  begins; the callback's latch says only that the call was cancelled.
 - **`InitializationStatus.SCHEMA_CHANGED` is terminal for the process**, so it leaks between tests:
   every test that drives a leave calls `resetForTest()` in its tear-down.
 

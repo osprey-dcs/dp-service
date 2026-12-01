@@ -780,6 +780,15 @@ public abstract class GrpcServerBase {
         return schemaWatch;
     }
 
+    /**
+     * True once the gRPC server has terminated: every transport is closed, so no call is open.
+     * False before {@link #start()}; for the test.
+     */
+    boolean isServerTerminated() {
+        final Server current = server;
+        return current != null && current.isTerminated();
+    }
+
     /** True once the gate is open. */
     protected boolean isGateOpen() {
         return gate.isOpen();
