@@ -79,19 +79,16 @@ public class GrpcServerBaseStartupTest {
         final AtomicInteger calls = new AtomicInteger();
         final CountDownLatch streamOpen = new CountDownLatch(1);
         final CountDownLatch streamCancelled = new CountDownLatch(1);
-        // shared with the server, for the order of what happened
-        volatile ConcurrentLinkedQueue<String> events;
 
         /** Holds the stream open until the client or the server ends it, as ingestion does. */
         @Override
         public void queryDataStream(
                 QueryDataRequest request, StreamObserver<QueryDataResponse> observer) {
-            ((ServerCallStreamObserver<QueryDataResponse>) observer).setOnCancelHandler(() -> {
-                if (events != null) {
-                    events.add("stream-cancelled");
-                }
-                streamCancelled.countDown();
-            });
+            // gRPC runs this on the server's executor, and the server terminating does not wait
+            // for it: it says that the call was cancelled, never when. A test that needs the
+            // cancellation ordered against the drain reads TestServer.terminatedAtFini.
+            ((ServerCallStreamObserver<QueryDataResponse>) observer)
+                    .setOnCancelHandler(streamCancelled::countDown);
             observer.onNext(QueryDataResponse.getDefaultInstance());
             streamOpen.countDown();
         }
@@ -147,12 +144,13 @@ public class GrpcServerBaseStartupTest {
         // when set, finiService_() blocks on it
         volatile CountDownLatch finiRelease = null;
         final CountDownLatch finiEntered = new CountDownLatch(1);
+        // whether the gRPC server had terminated, so that no call was open, when the drain began
+        final AtomicReference<Boolean> terminatedAtFini = new AtomicReference<>();
 
         TestServer(TestService service, int metricsPort) {
             super(service);
             this.service = service;
             this.metricsPort = metricsPort;
-            service.events = events;
         }
 
         @Override
@@ -204,6 +202,7 @@ public class GrpcServerBaseStartupTest {
         protected void finiService_() {
             finiCalls.incrementAndGet();
             finiThread.set(Thread.currentThread().getName());
+            terminatedAtFini.compareAndSet(null, isServerTerminated());
             events.add("fini-start");
             finiEntered.countDown();
             final CountDownLatch release = finiRelease;
@@ -788,8 +787,9 @@ public class GrpcServerBaseStartupTest {
         assertEquals(1, server.finiCalls.get());
         assertEquals("test-main", server.finiThread.get());
         assertEquals(
-                List.of("stream-cancelled", "fini-start", "fini-end", "exit:4"),
-                List.copyOf(server.events));
+                "the calls must have ended before the drain", Boolean.TRUE,
+                server.terminatedAtFini.get());
+        assertEquals(List.of("fini-start", "fini-end", "exit:4"), List.copyOf(server.events));
         assertEquals(GrpcServerBase.Lifecycle.SCHEMA_CHANGED, server.getLifecycle());
         assertTrue(server.startedWatch.isStopped());
 
@@ -923,10 +923,11 @@ public class GrpcServerBaseStartupTest {
         assertTrue(server.service.streamCancelled.await(10, TimeUnit.SECONDS));
         assertTrue("waited " + elapsedMillis + " ms", elapsedMillis >= 300L);
         assertTrue(stream.poll(10, TimeUnit.SECONDS) instanceof StatusRuntimeException);
-        final List<String> events = List.copyOf(server.events);
-        assertTrue(
-                "the call must be cancelled before the drain: " + events,
-                events.indexOf("stream-cancelled") >= 0
-                        && events.indexOf("stream-cancelled") < events.indexOf("fini-start"));
+        // The stream never ends by itself, so a server that had terminated when the drain began
+        // had cancelled it. Not the order of the service's cancel callback against the drain:
+        // that callback runs on the server's executor and can be delivered after termination.
+        assertEquals(
+                "the call must be cancelled before the drain", Boolean.TRUE,
+                server.terminatedAtFini.get());
     }
 }
