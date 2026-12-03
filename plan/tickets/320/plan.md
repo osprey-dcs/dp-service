@@ -73,7 +73,8 @@ exception and does not reach the client. `onError()` on a cancelled call does no
 `onNext()` (#326), so no cancellation check is needed before it.
 
 Not measured: a description longer than the client's metadata limit (see D4), and `onError()`
-racing another thread's `onNext()` on the same observer (see D6).
+racing another thread's `onNext()` on the same observer (see D6 for the bidi stream and D7 for
+the subscriptions, where it is the likelier case).
 
 ### 4. Three job types have more than a stream to end
 
@@ -88,14 +89,55 @@ racing another thread's `onNext()` on the same observer (see D6).
   subscription carries on without it, so the client's event data is silently incomplete.
 
 `EventMonitor.requestShutdown()` ends by calling `responseObserver.onCompleted()` unless the call
-is cancelled (`EventMonitor.java:493`). After the worker has closed the call with a status,
-`isCancelled()` is still false and that `onCompleted()` throws `IllegalStateException`.
+is cancelled (`EventMonitor.java:493`), and `SourceMonitor.requestShutdown()` does the same
+(`SourceMonitor.java:115`). After a call has been closed with a status, `isCancelled()` is still
+false and that `onCompleted()` throws `IllegalStateException`.
+
+**These observers already have several writers.** `SourceMonitor.publishDataBucket()` is called
+from every ingestion worker that handles a request naming a subscribed PV, with no lock
+(`SourceMonitorManager.publishDataSubscriptions()`). An `EventMonitor` sends from every
+ingestion-stream worker handling one of its messages and from its buffer flush thread. Each send
+is guarded by `safeToSendResponse()`, which reads the monitor's `shutdownRequested` flag and
+`isCancelled()` and then sends: a check followed by an act, with nothing between them. So gRPC's
+one-writer rule for a `StreamObserver` is already broken on these two streams, and a send that
+passes the check just before `requestShutdown()` completes the call already throws
+`IllegalStateException` in the sender today. This ticket does not introduce that, and D7 is
+written so as not to widen it.
+
+Both terminations are safe for a monitor whose subscription was never initiated, which is the
+state a failed `SubscribeDataEventJob` leaves: `SubscribeDataCallManager.terminateSubscription()`
+tests its call for null (`SubscribeDataCallManager.java:100`), and a `SourceMonitor` is always
+registered before its job is built. Both `shutdown()` calls an `EventMonitor` makes on the way
+(`DataBufferManager`, `TriggeredEventManager`) wait up to 5 s for their scheduler to end.
 
 ### 5. `IngestDataJob` has no caller to answer
 
 Ingestion acknowledges on enqueue, so by the time the job runs its response has gone out, and the
 job holds no observer. `dp.ingest.requests` already records such a request as `error`, since the
 outcome defaults to `error` and is recorded in a `finally`.
+
+### 6. A bidi stream's cursor is closed only by the client
+
+`QueryDataBidiStreamDispatcher` keeps its Mongo cursor across calls. It is closed when the cursor
+is exhausted, or by `QueryDataBidiStreamRequestObserver`'s `onError()` and `onCompleted()`, which
+gRPC calls when the client cancels or half-closes. A call that hangs today is therefore cleaned
+up when the client gives up and cancels. When the *server* closes a call, grpc-java does not
+call the request observer (from the library's source as remembered, not measured; Task 6
+measures it), so a call the worker ends with a status would leave the cursor, and on a
+multi-class request its session, open until the server times it out. `close()` on the dispatcher
+also dereferences `mongoCursor` without a null test (`QueryDataBidiStreamDispatcher.java:200`).
+
+### 7. An error on the internal `subscribeData` stream does not release the acknowledgment wait
+
+`SubscribeDataEventJob` calls the ingestion service's `subscribeData` and waits up to a minute
+on `EventMonitorSubscribeDataResponseObserver.ackLatch` for the first response
+(`awaitAckLatch()`). Only `onNext()` counts the latch down. `onError()` and `onCompleted()`
+enqueue a job and nothing else (`EventMonitorSubscribeDataResponseObserver.java:107`), so when
+the internal call ends with a status the ingestion-stream worker waits out the minute. That job,
+on another worker if one is free, sends the client an error and shuts the monitor down, so the
+client is usually answered promptly; the worker is not released. This is reachable today through
+the readiness gate's `UNAVAILABLE` (#293). This ticket makes it the ordinary outcome of a failed
+`SubscribeDataJob`, which used to send nothing at all.
 
 ## Design decisions
 
@@ -139,7 +181,7 @@ does).
 ### D4. The description names the job and the throwable, redacted and bounded
 
 `"internal error in <JobSimpleName>: <throwable.toString()>"`, passed through
-`SecretRedactor.redact()` and cut to 1,024 characters.
+`SecretRedactor.redact()` and cut, on a code point boundary, to at most 1,024 bytes of UTF-8.
 
 - The existing error responses already carry `ex.getMessage()` to the client, so this exposes
   nothing new in kind. The redactor is there because a driver exception can quote a connection
@@ -148,20 +190,26 @@ does).
   its metadata limit (8 KiB by default in grpc-java; from the documentation, not measured here).
   An oversized description would turn the status the client was meant to read into a different
   failure. Task 6 measures it.
+- **The bound is on bytes, not characters.** gRPC percent-encodes the description
+  (`grpc-message`): every byte outside printable ASCII becomes three. A three-byte character
+  therefore costs nine bytes in the trailer, and 1,024 of them would be 9,216, over the limit
+  the cut exists to stay under. 1,024 bytes of UTF-8 are at most 3,072 in the trailer.
 - Building the description runs `toString()` on an arbitrary throwable, which can itself throw.
   It is built under its own catch, and the fallback is a constant string.
 
 ### D5. The response is attempted from `handleWorkerThrowable()`, after the log call, and cannot throw
 
 `CLAUDE.md` (Handler Workers Must Outlive Their Jobs): the handler the worker's catch calls must
-never throw. So the three steps (build the description, call `onError()`, run the job's cleanup
-hook of D7) are each under their own `catch (Throwable)`. A fatal error raised in any of them
-goes to `reportFatalAndExit()`, as it does from the log call today.
+never throw. So the three steps, in this order (run the job's release hook of D7, build the
+description, call `onError()`), are each under their own `catch (Throwable)`. A fatal error
+raised in any of them goes to `reportFatalAndExit()`, as it does from the log call today. A
+non-fatal throw from the release hook is logged and the status is still sent.
 
 - **A fatal throwable is not answered.** The process halts. An `onError()` first would allocate
   on an exhausted heap and delay the halt.
-- **`IllegalStateException` from `onError()` means the job had already closed the call** and is
-  logged at debug. Anything else thrown there is logged at warn.
+- **`IllegalStateException` from `onError()` means the call was already closed**, by the job
+  or, on a subscription, by another thread shutting the monitor down. It is logged at debug.
+  Anything else thrown there is logged at warn.
 - **The existing log line stays the first step** and changes its wording, since "dropped without
   dispatching" is no longer the whole of it. The line after the attempt says which of three
   things happened: the caller was sent `INTERNAL`, the call was already closed, or the job has
@@ -170,7 +218,7 @@ goes to `reportFatalAndExit()`, as it does from the log call today.
 The logic goes in a package-private class in `common/handler`, `JobFailureResponder`, so that it
 can be tested against a real gRPC server without a handler around it.
 
-### D6. `queryDataBidiStream` is included, with a known race
+### D6. `queryDataBidiStream` is included, with a known race, and its cursor is closed
 
 `QueryDataBidiStreamDispatcher` serializes its own sends under `cursorLock`, and gRPC threads
 call `next()` and `close()` on it after the job has returned. The worker's `onError()` is outside
@@ -183,20 +231,55 @@ alternative, leaving bidi out, keeps the hang on a path that has it today. The m
 removal (osprey-dcs/data-platform#106). A later `next()` on the closed call throws
 `IllegalStateException` on the gRPC thread, which gRPC logs.
 
-### D7. A job may release what its handler registered: `HandlerJob.afterFailure()`
+The cursor is a separate matter from the race and is not accepted (finding 6). `QueryDataJob`
+implements the release hook of D7 by closing its dispatcher when that is the bidi dispatcher.
+`QueryDataBidiStreamDispatcher.close()` takes `cursorLock`, so it waits for a send in progress,
+and gets the null test it lacks: a job can fail before any cursor was assigned.
 
-A no-op by default, called by the worker after the response attempt, under its own catch. The
-three subscription job types override it (finding 4):
+### D7. A job releases what its handler registered, before the status: `HandlerJob.releaseOnFailure()`
 
-- `SubscribeDataJob`: `manager.terminateMonitor(monitor)`.
-- `SubscribeDataEventJob` and `EventMonitorSubscribeDataResponseJob`:
-  `eventMonitor.initiateShutdown()`.
+A no-op by default, called by the worker **before** the response attempt, under its own catch.
+Its contract: release what the handler set up for this job, and do not close the caller's call.
+Four job types override it:
 
-The status is sent first and the cleanup second. In the other order `requestShutdown()` would
-complete the call with OK, and the client would see a subscription that ended normally.
+- `SubscribeDataJob`: shut its `SourceMonitor` down without completing the call, and remove it
+  from the manager.
+- `SubscribeDataEventJob` and `EventMonitorSubscribeDataResponseJob`: the same for the
+  `EventMonitor`.
+- `QueryDataJob`: close the bidi dispatcher's cursor (D6).
 
-`EventMonitor.requestShutdown()` and `SourceMonitor.requestShutdown()` must then tolerate a call
-that is already closed: the final `onCompleted()` goes under a catch for `IllegalStateException`.
+**The monitor is silenced first and the status sent second.** Both monitors gate every send on
+their `shutdownRequested` flag (finding 4). In the other order there is a stretch, between the
+worker's `onError()` and the cleanup setting that flag, in which every publisher still passes
+the check and calls `onNext()` on a call that is closed: an `IllegalStateException` in an
+unrelated `IngestDataJob`, or on the buffer flush thread. Setting the flag first leaves only the
+send that had already passed the check, which is the race that exists today against
+`requestShutdown()`'s own `onCompleted()`.
+
+That needs a shutdown that does not complete the call, since `requestShutdown()` would end it
+with OK and the client would see a subscription that ended normally:
+
+- `SourceMonitor` and `EventMonitor` each get `shutdownWithoutCompleting()`. It shares the
+  compare-and-set on `shutdownRequested` and the teardown with `requestShutdown()` and leaves
+  out the final `onCompleted()`. Whichever of the two wins the compare-and-set is the only one
+  to act, so a later `requestShutdown()` from the manager's own shutdown does nothing and no
+  `onCompleted()` reaches a closed call. If `requestShutdown()` won, the call is completed and
+  the worker's status is refused as already closed (D5), which is correct: the subscription had
+  ended.
+- Each manager gets `terminateMonitorWithoutCompleting()`, which calls the monitor's method
+  **before** any test of the manager's own `shutdownRequested`, then removes the monitor.
+  `SourceMonitorManager.terminateMonitor()` returns early when the manager is shutting down,
+  and a hook that went through it would leave the flag unset and the status sent.
+
+Costs, accepted:
+
+- **The status can be delayed by the teardown.** An `EventMonitor`'s teardown shuts down two
+  schedulers and waits up to 5 s for each (finding 4). They are normally idle and return at
+  once. The bound is 10 s on a path that hangs for 60 s today.
+- **The remaining race is not closed.** A send that passed `safeToSendResponse()` before the
+  flag was set can still reach the call after the status. Closing it means serializing every
+  send on each monitor with its shutdown, which is a change to both monitors' send paths and
+  not to failure handling (Out of scope).
 
 **A throw while handling one subscription message ends the subscription.** This is a behavior
 change for `EventMonitorSubscribeDataResponseJob`: today the message is dropped and the
@@ -210,8 +293,16 @@ needs a reviewer's eye.
 `enqueueJob()` discards a job when the enqueueing thread is interrupted, which happens during
 shutdown. Its caller is in the same position as the caller of a failed job. The same responder
 answers it, with `UNAVAILABLE` and "service is shutting down": the request was never attempted,
-so a retry elsewhere is correct. The call is made on the enqueueing thread, which is the gRPC
-thread for that call, after `job.discarded()` has recorded the telemetry.
+so a retry elsewhere is correct. The call is made on the enqueueing thread, after
+`job.discarded()` has recorded the telemetry and after `job.releaseOnFailure()` (D7), which a
+discarded subscription job needs as much as a failed one: its monitor was registered before the
+enqueue.
+
+The enqueueing thread is the gRPC thread of the call being ended for every job type but one.
+`EventMonitorSubscribeDataResponseJob` is enqueued from the callback thread of the internal
+`subscribeData` client call, and the call it ends is the `subscribeDataEvent` client's. That is
+the several-writers situation of finding 4 again, during shutdown, with the monitor silenced
+first.
 
 Since #331 the stop cancels open calls anyway, so this changes little in practice. It is included
 because leaving it out would leave one documented path on which a caller is knowingly not
@@ -231,7 +322,25 @@ answered.
 The in-process server of the integration tests produces no `grpc.server.*` series, so the tests
 assert on the client's status, not on that metric.
 
-### D10. Existing catches stay
+### D10. An error on the internal `subscribeData` stream releases the acknowledgment wait
+
+Finding 7. `EventMonitorSubscribeDataResponseObserver.onError()` and `onCompleted()` record the
+error and count `ackLatch` down before they enqueue their job, as `onNext()` does for an
+exceptional result. `initiateSubscription()` then returns the error at once and
+`SubscribeDataEventJob` rejects the subscription, where it used to hold a worker for a minute.
+
+The client is answered once, by whichever of two paths runs first: the job's reject carrying the
+recorded message, or the queued job's `handleError()`. The second finds the monitor shut down
+and sends nothing. Both are the method's own `ExceptionalResult` followed by a normal end of
+stream, not a status: the ingestion-stream service classified this failure itself. The message
+does not carry the ingestion service's status description; `onError()` logs it, with the
+exception object (it logs `getMessage()` at debug today).
+
+Included here, though the defect is older than this ticket, because without it "a failed job
+ends the call promptly" is false for the worker on the other side of the one call a dp service
+makes to another.
+
+### D11. Existing catches stay
 
 A job that catches an unchecked exception and sends its method's error response gives the client
 a classified failure in the documented shape. `ExportDataJobBase`'s two catches, the
@@ -251,23 +360,25 @@ Package-private, static methods, no state.
   non-fatal. A fatal throwable from any step is rethrown to the caller, which owns the exit.
 - `static Outcome respondDiscarded(HandlerJob job)`: the same with `UNAVAILABLE` (D8).
 - `static String describe(String jobName, Throwable throwable)`: D4, with the constant fallback.
-  `MAX_DESCRIPTION_CHARS = 1024`.
+  `MAX_DESCRIPTION_UTF8_BYTES = 1024`, cut on a code point boundary.
 
 ### Task 2: `HandlerJob`
 
-- Add the abstract `responseObserver()` (D3) and the no-op `afterFailure()` (D7), each with
+- Add the abstract `responseObserver()` (D3) and the no-op `releaseOnFailure()` (D7), each with
   Javadoc stating the contract: `responseObserver()` returns the same observer every time and
-  does no work; `afterFailure()` runs after the status has been sent.
+  does no work; `releaseOnFailure()` runs before the status is sent, for a failed job and for a
+  discarded one, and must not close the caller's call.
 - Update the Javadoc of `discarded()`, which says the caller is never answered.
 
 ### Task 3: `QueueHandlerBase`
 
 - `handleWorkerThrowable()`: after the existing log call, for a non-null job, call
-  `JobFailureResponder.respond()`, log the outcome (D5), then `job.afterFailure()`. Each under
-  its own `catch (Throwable)` that sends a fatal error to `reportFatalAndExit()` and drops
-  anything else. Reword the first log line and the method's Javadoc.
-- `enqueueJob()`: after `job.discarded()`, call `respondDiscarded()` under a
-  `catch (Throwable)`. Update the method's Javadoc, which says the stream is never answered.
+  `job.releaseOnFailure()`, then `JobFailureResponder.respond()`, and log the outcome (D5).
+  Each under its own `catch (Throwable)` that sends a fatal error to `reportFatalAndExit()` and
+  logs anything else. Reword the first log line and the method's Javadoc.
+- `enqueueJob()`: after `job.discarded()`, call `job.releaseOnFailure()` and then
+  `respondDiscarded()`, each under a `catch (Throwable)`. Update the method's Javadoc, which
+  says the stream is never answered.
 - `executeJob()`'s Javadoc ("a job that throws never dispatches") gets the same correction.
 
 ### Task 4: `responseObserver()` on every job (39 classes)
@@ -283,16 +394,19 @@ Package-private, static methods, no state.
 - Test job classes under `src/test` that extend `HandlerJob` get the method too; most return
   null.
 
-### Task 5: the subscription jobs' cleanup (D7)
+### Task 5: the release hooks (D6, D7) and the acknowledgment wait (D10)
 
-- `afterFailure()` on `SubscribeDataJob`, `SubscribeDataEventJob` and
-  `EventMonitorSubscribeDataResponseJob`.
-- `EventMonitor.requestShutdown()` and `SourceMonitor.requestShutdown()`: catch `IllegalStateException`
-  around the final `onCompleted()`, logged at debug.
-- Confirm by reading `SourceMonitorManager.terminateMonitor()` and
-  `EventMonitorManager.terminateMonitor()` that each is safe to call for a monitor whose
-  subscription was never initiated, which is the state a failed `SubscribeDataEventJob` leaves.
-  If either is not, fix it here and record it in this plan.
+- `SourceMonitor` and `EventMonitor`: `shutdownWithoutCompleting()`, sharing one private method
+  with `requestShutdown()` so that the compare-and-set and the teardown are written once.
+- `SourceMonitorManager` and `EventMonitorManager`: `terminateMonitorWithoutCompleting()`, the
+  monitor's method first and unconditionally, then the removal.
+- `releaseOnFailure()` on `SubscribeDataJob`, `SubscribeDataEventJob` and
+  `EventMonitorSubscribeDataResponseJob`, calling the manager's new method.
+- `releaseOnFailure()` on `QueryDataJob`: close the dispatcher when it is a
+  `QueryDataBidiStreamDispatcher`. Add the null test to that class's `close()`.
+- `EventMonitorSubscribeDataResponseObserver.onError()` and `onCompleted()`: set `isError`, add
+  the message, count `ackLatch` down, then enqueue the job as now. Log the throwable with the
+  exception object.
 
 ### Task 6: tests
 
@@ -300,15 +414,31 @@ Package-private, static methods, no state.
   loopback gRPC server and generated stubs, one case per row of the table in finding 3. It
   asserts both sides: the responder's `Outcome` and what the client received. Also: a null
   observer; a throwable whose `toString()` throws; a description with a connection string in it
-  (redacted); and a 100,000-character message, asserting that the client receives `INTERNAL`
-  with a description of at most 1,024 characters. Run that last case once with the cut removed
-  to record in this plan what an oversized description does.
+  (redacted); and a 100,000-character message, once in ASCII and once in a three-byte character
+  (the euro sign), asserting that the client receives `INTERNAL` with a description of at most
+  1,024 UTF-8 bytes that ends on a whole character. **The two size cases run on a Netty server**:
+  the in-process transport is not expected to enforce a metadata limit, so it cannot show the
+  failure the cut prevents. Run them once with the cut removed, and the euro case once with the
+  cut at 1,024 characters, to record in this plan what an oversized description does.
+- On the same Netty server, a bidi call the server ends with `onError()` while the client has
+  not half-closed: record whether the request observer's `onError()` or `onCompleted()` is
+  called (finding 6). If it is, the hook on `QueryDataJob` stays, as the close that does not
+  depend on it, and the finding is corrected.
 - `QueueHandlerBaseWorkerSurvivalTest`: a job that throws with a `FakeServerCallStreamObserver`
   is answered with `INTERNAL` and the worker takes the next job; a job whose `onError()` throws,
-  and a job whose `afterFailure()` throws, each leave the worker alive; a fatal throwable is not
-  answered; the order is status, then `afterFailure()`.
-- A discarded job is answered `UNAVAILABLE` (in `QueueHandlerBaseLifecycleTest` or beside the
-  existing discard test, wherever that is).
+  and a job whose `releaseOnFailure()` throws, each leave the worker alive, and the second is
+  still answered; a fatal throwable is not answered; the order is `releaseOnFailure()`, then
+  the status.
+- A discarded job is released and then answered `UNAVAILABLE` (in
+  `QueueHandlerBaseLifecycleTest` or beside the existing discard test, wherever that is).
+- `SourceMonitor` and `EventMonitor`, each with a `FakeServerCallStreamObserver`:
+  `shutdownWithoutCompleting()` does not complete the call, a send after it is not made, and a
+  `requestShutdown()` after it does not complete the call either; in the other order the call
+  is completed once.
+- `queryDataBidiStream`: a job that throws after its cursor was assigned leaves the cursor
+  closed; one that throws before any cursor was assigned does not throw from the hook.
+- `EventMonitorSubscribeDataResponseObserver`: `onError()` and `onCompleted()` before any
+  `onNext()` each release `awaitAckLatch()` at once with `isError()` true.
 - One test through a real handler, per service family that has its own job shape: a `Mockito`
   client that throws an unchecked exception from the lookup, asserting the client's
   `StatusRuntimeException` is `INTERNAL` and arrives well inside the 60 s await. Annotation
@@ -316,6 +446,9 @@ Package-private, static methods, no state.
   and export.
 - `subscribeDataEvent`: a throw from `EventMonitor.handleSubscribeDataResponse()` ends the
   client's stream with `INTERNAL` and removes the monitor from the manager.
+- `subscribeData`: a `SubscribeDataJob` whose PV lookup throws ends the stream with `INTERNAL`,
+  removes the monitor from the manager, and a later ingestion request naming its PV publishes
+  nothing to it and does not throw.
 - Each new regression test is run once with the fix reverted, to confirm it fails by timing out
   and not for another reason.
 - Search the existing tests for any that assert the old behavior (a latch that is expected to
@@ -327,7 +460,10 @@ Package-private, static methods, no state.
   - Handler Workers Must Outlive Their Jobs: replace "a non-fatal throwable out of a job still
     leaves the caller's stream unanswered" with the new behavior and its invariants (the
     responder cannot throw; fatal is not answered; `responseObserver()` is abstract on purpose;
-    status first, cleanup second; existing catches stay, D10).
+    `releaseOnFailure()` runs first and must not close the call, and a monitor is silenced
+    before the status is sent; the description is bounded in bytes; existing catches stay,
+    D11). Also that the two subscription observers have several writers, and what is and is not
+    done about it.
   - The passages that describe an escape as a hang (#235 lookup helpers, #248 ObjectId, #271
     `cursor()` catch, #274 mid-read failure, the telemetry section) stay as the history they
     are, with the consequence corrected where it is stated in the present tense: an escape is
@@ -349,6 +485,10 @@ Package-private, static methods, no state.
   if a client cannot handle a status error.
 - **Counting RPC-layer validation rejects**, the other request class the dp metrics do not see.
   `CLAUDE.md` names it as a follow-on; no ticket yet.
+- **Serializing the sends on `SourceMonitor` and `EventMonitor` with their shutdown.** Finding 4
+  and D7: the check in `safeToSendResponse()` and the send are not one step, so a send can
+  reach a call another thread has just closed, and two workers can be inside one observer.
+  Existing behavior, narrowed as far as failure handling can narrow it. No ticket yet; file one.
 - **`subscribeData`'s reject and error responses do not complete the stream or release the
   monitor** (`IngestionServiceImpl.sendSubscribeDataResponseReject()` calls only `onNext`).
   Existing behavior, noticed during triage, not changed here. No ticket yet; file one if the
@@ -363,7 +503,8 @@ Package-private, static methods, no state.
 
 - Nothing blocks this. It needs no dp-grpc change and no release of another repo.
 - Tasks 1 to 3 are one commit that does not compile without Task 4, so Tasks 1 to 4 land
-  together; Task 5 depends on them; Task 6 can be written alongside each.
+  together; Task 5 depends on them, except its last item (D10), which depends on nothing; Task 6
+  can be written alongside each.
 - It does not depend on #321 or on data-platform#106, and neither depends on it.
 - **To check before the release that carries this, not before the merge:** that dp-desktop-app
   and dp-python-lib report a gRPC status error from these methods usefully. Not verified here.
@@ -376,8 +517,12 @@ Package-private, static methods, no state.
 ## Open risks
 
 - **The description limit (D4) is from documentation**, and Task 6 measures it. If a client
-  fails differently than expected on an oversized trailer, the 1,024 cut already keeps this
-  change clear of it; the measurement is to record the reason for the constant.
-- **Monitor termination for a never-initiated subscription** (Task 5) has not been read through.
-- **The bidi race (D6)** is accepted without a test, since it needs two threads inside one
-  observer at a chosen moment.
+  fails differently than expected on an oversized trailer, the cut already keeps this change
+  clear of it; the measurement is to record the reason for the constant.
+- **That a server-side close does not reach the bidi request observer (finding 6) is from
+  memory of the library**, and Task 6 measures it. The hook is correct either way.
+- **The status waits for an `EventMonitor`'s teardown (D7)**, up to 10 s if both schedulers are
+  busy. If that shows up in the tests, the teardown after the flag can move behind the status;
+  the flag cannot.
+- **The bidi race (D6) and the remaining subscription race (D7)** are accepted without a test,
+  since each needs two threads inside one observer at a chosen moment.
