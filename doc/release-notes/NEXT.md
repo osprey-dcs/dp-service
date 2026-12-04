@@ -27,6 +27,7 @@ person cutting the release has any reason to re-read.
 - [An interrupted schema migration recovers by itself (Issue #292)](#an-interrupted-schema-migration-recovers-by-itself-issue-292)
 - [Services bind their port before initializing, and serve gRPC health (Issue #293)](#services-bind-their-port-before-initializing-and-serve-grpc-health-issue-293)
 - [A serving service leaves when the schema is being migrated (Issue #331)](#a-serving-service-leaves-when-the-schema-is-being-migrated-issue-331)
+- [A request that fails inside the service is answered with a status (Issue #320)](#a-request-that-fails-inside-the-service-is-answered-with-a-status-issue-320)
 - [Cutting the release](#cutting-the-release)
 
 ---
@@ -544,6 +545,61 @@ serving process last read the schema version marker. Alert when it exceeds a min
 [metrics.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/metrics.md#startup-and-schema-migration-metrics-all-services).
 
 No new configuration, no dp-grpc change, no schema version change.
+
+---
+
+## A request that fails inside the service is answered with a status (Issue #320)
+
+When an unexpected exception escaped the code handling a request, the service logged it and sent
+the caller nothing. The call stayed open until the client's own timeout, 60 seconds in the Java
+client and for ever in a client that set none, and the caller then learned only that it had timed
+out. Several such cases were fixed one at a time in earlier releases. This release closes the
+whole class: the call is ended at once with the gRPC status `INTERNAL`, whose description names
+what failed, for example:
+
+```
+INTERNAL: internal error in GetDataSetJob: java.lang.IllegalStateException: ...
+```
+
+This applies to every method of every service.
+
+**For a client, this status is new on these methods.** Until now every failure a service reported
+arrived as an OK response carrying an `ExceptionalResult`, and that is still how every failure
+the service classifies is reported: a rejected request, a not-found, a database error. `INTERNAL`
+is what a client gets when the service did not classify the failure. A client that reads only the
+response payload should also handle a status error; every gRPC client library surfaces one (an
+exception from a blocking stub, `onError` on a stream observer). `INTERNAL` is not a status to
+retry automatically: the same request is likely to fail the same way, and it is worth a report
+with the description and the service log.
+
+During shutdown, a request that was accepted but could not be queued is ended with `UNAVAILABLE`
+and "service is shutting down". It was not attempted and can be retried.
+
+**`subscribeDataEvent` now ends on an internal failure where it used to continue.** An unexpected
+exception while handling one message of a subscription dropped that message and the subscription
+went on, with event data missing and nothing to show it. The subscription now ends with
+`INTERNAL`. Resubscribe.
+
+Related fixes in the same change:
+
+- A `queryDataBidiStream` call that fails this way closes its database cursor. It was left open
+  until the client cancelled.
+- A `subscribeDataEvent` request whose internal subscription to the ingestion service fails
+  outright (the ingestion service is still starting, for example) is rejected at once. It held a
+  worker for a minute.
+- A `subscribeDataEvent` request that the ingestion service rejects (a PV that is not in the
+  archive, for example) is answered once, with the reject. It was usually followed by a second
+  message, an error with the same text.
+- A `subscribeData` or `subscribeDataEvent` request that fails while being set up no longer
+  leaves its subscription registered.
+
+**For an operator**, these failures were visible only as a log line and are now counted by gRPC's
+own server metrics under `grpc_status="INTERNAL"`, per method. [metrics.md](https://github.com/osprey-dcs/dp-service/blob/main/doc/metrics.md#handler-metrics-all-services)
+has the query. The log line for the failure is `<Job> threw out of execute()`, followed by one
+saying what the caller was sent; the old wording, "job dropped without dispatching", is gone, so
+update any log alert that matched it.
+
+No configuration, schema, or API definition changes.
 
 ---
 

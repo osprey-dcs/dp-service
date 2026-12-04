@@ -156,4 +156,9 @@ public class QueryBucketsUnaryDispatcher extends AbstractQueryBucketsDispatcher 
             recordCursorTime(cursor);
         }
     }
+
+    @Override
+    public StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
 }

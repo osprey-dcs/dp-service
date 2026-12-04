@@ -427,7 +427,7 @@ public class MongoSyncAnnotationClient extends MongoSyncClient implements MongoA
         } catch (Exception ex) {
             // Not necessarily a MongoException: an unparseable id throws IllegalArgumentException
             // from the ObjectId constructor. The job validates the id first, but an escapee here
-            // would be swallowed by QueueHandlerBase and hang the caller's stream.
+            // would escape the job and end the caller's call with a bare INTERNAL (#320).
             final String errorMsg = "exception checking annotations referencing dataSetId '"
                     + dataSetId + "': " + ex.getMessage();
             logger.error("deleteDataSet reference check error: {}", ex.getMessage(), ex);

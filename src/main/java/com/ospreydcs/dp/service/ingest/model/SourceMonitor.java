@@ -98,12 +98,40 @@ public class SourceMonitor {
         return !serverCallStreamObserver.isCancelled();
     }
 
+    /**
+     * Shuts the monitor down and completes the subscriber's call, unless it is cancelled.
+     */
     public void requestShutdown() {
+        shutdown(true);
+    }
 
-        logger.debug("requestShutdown id: {}", responseObserver.hashCode());
+    /**
+     * Shuts the monitor down and leaves the subscriber's call open, for a caller that is about to
+     * end that call with a status (issue #320, {@code HandlerJob.releaseOnFailure()}).
+     * {@link #requestShutdown()} would complete it with OK, and the client would see a
+     * subscription that ended normally.
+     *
+     * <p>The two share one compare-and-set on {@code shutdownRequested}, so whichever is called
+     * first is the only one to act: a {@code requestShutdown()} after this one does not complete
+     * the call, and no {@code onCompleted()} reaches a call a status has closed. Every send is
+     * gated on the same flag ({@code safeToSendResponse()}), so after this returns no publisher
+     * starts a send. One that had already passed the gate can still reach the call
+     * (osprey-dcs/dp-service#340).
+     */
+    public void shutdownWithoutCompleting() {
+        shutdown(false);
+    }
+
+    private void shutdown(boolean completeCall) {
+
+        logger.debug("shutdown id: {} completeCall: {}", responseObserver.hashCode(), completeCall);
 
         // use AtomicBoolean flag to control cancel, we only need one caller thread cleaning things up
         if (shutdownRequested.compareAndSet(false, true)) {
+
+            if (!completeCall) {
+                return;
+            }
 
             // close API response stream
             ServerCallStreamObserver<SubscribeDataResponse> serverCallStreamObserver =

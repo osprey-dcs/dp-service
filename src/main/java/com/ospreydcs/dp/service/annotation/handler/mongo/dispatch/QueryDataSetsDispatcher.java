@@ -38,8 +38,8 @@ public class QueryDataSetsDispatcher extends Dispatcher {
                 QueryDataSetsResponse.DataSetsResult.newBuilder();
 
         // A malformed stored document must produce a reportable error, never an unchecked throw: an
-        // escaped exception is swallowed by QueueHandlerBase's worker and the caller's response
-        // stream hangs until deadline with nothing sent.
+        // escaped exception ends the caller's call with a bare INTERNAL status (#320; before
+        // that, the stream hung until its deadline with nothing sent).
         try {
             for (DataSetDocument dataSetDocument : queryResult.getDocuments()) {
                 dataSetsResultBuilder.addDataSets(dataSetDocument.toDataSet());

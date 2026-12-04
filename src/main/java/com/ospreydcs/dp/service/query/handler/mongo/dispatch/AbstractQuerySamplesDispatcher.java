@@ -419,4 +419,9 @@ public abstract class AbstractQuerySamplesDispatcher extends QueryV2Dispatcher {
         }
         return new long[]{endSecs, endNanos};
     }
+
+    @Override
+    public StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
 }

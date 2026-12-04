@@ -18,4 +18,5 @@ public interface IngestionStreamHandlerInterface
             StreamObserver<SubscribeDataEventResponse> responseObserver);
 
     void terminateEventMonitor(EventMonitor eventMonitor);
+    void terminateEventMonitorWithoutCompleting(EventMonitor eventMonitor);
 }

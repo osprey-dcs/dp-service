@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.ingestionstream.handler.job;
 
+import io.grpc.stub.StreamObserver;
 import com.ospreydcs.dp.service.common.handler.HandlerJob;
 import com.ospreydcs.dp.service.common.model.ResultStatus;
 import com.ospreydcs.dp.service.ingestionstream.handler.EventMonitorManager;
@@ -27,6 +28,22 @@ public class SubscribeDataEventJob extends HandlerJob {
         this.handler = handler;
         this.eventMonitor = eventMonitor;
         this.eventMonitorManager = manager;
+    }
+
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return eventMonitor.responseObserver;
+    }
+
+    /**
+     * Releases the {@code EventMonitor} the handler registered before it enqueued this job
+     * (issue #320), without completing the call the worker is about to end with a status. Safe
+     * for a monitor whose subscription was never initiated: the call manager tests its call for
+     * null.
+     */
+    @Override
+    protected void releaseOnFailure() {
+        eventMonitor.initiateShutdownWithoutCompleting();
     }
 
     @Override

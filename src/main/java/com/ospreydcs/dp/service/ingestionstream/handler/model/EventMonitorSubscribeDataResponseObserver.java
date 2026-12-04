@@ -78,13 +78,14 @@ public class EventMonitorSubscribeDataResponseObserver implements StreamObserver
 
         switch (subscribeDataResponse.getResultCase()) {
             case EXCEPTIONALRESULT -> {
+                final String errorMsg = subscribeDataResponse.getExceptionalResult().getMessage();
+                if (releaseAckWaitIfPending(errorMsg)) {
+                    // The first response is the ingestion service's reject or error. The waiting
+                    // job reports it, and no job is enqueued for it; see releaseAckWaitIfPending().
+                    return;
+                }
                 isError.set(true);
-                errorMessageList.add(subscribeDataResponse.getExceptionalResult().getMessage());
-//                if (subscribeDataResponse.getExceptionalResult().getExceptionalResultStatus() == ExceptionalResult.ExceptionalResultStatus.RESULT_STATUS_REJECT) {
-//                    isReject.set(true);
-//                } else {
-//                    isError.set(true);
-//                }
+                errorMessageList.add(errorMsg);
             }
             case ACKRESULT -> {
             }
@@ -103,12 +104,50 @@ public class EventMonitorSubscribeDataResponseObserver implements StreamObserver
         handler.addJob(job);
     }
 
+    /**
+     * Hands a failure of the subscription to the job waiting for the acknowledgment, if one still
+     * is, and returns whether it did (issue #320, D10). Called for the three ways the stream can
+     * fail before it is established: a first response that is an exceptional result (the
+     * ingestion service's reject for a PV it does not hold, the usual case), a status, and
+     * completion.
+     *
+     * <p><b>Exactly one party reports such a failure to the subscriber.</b> While the first
+     * response is still awaited, {@code SubscribeDataEventJob} is blocked in
+     * {@link #awaitAckLatch()} on a worker: the error is recorded and the latch released, and
+     * that job sends the reject. The caller enqueues no job when this returns true. With one
+     * enqueued, the two ran at once on two workers: both passed the monitor's send gate before
+     * either set its shutdown flag, and the subscriber was sent a reject and an error for one
+     * failure, or an {@code onNext()} reached a call the other had completed. {@code onError()}
+     * and {@code onCompleted()} enqueued one until the first PR #341 review, and {@code onNext()}
+     * for an exceptional first response until the second, where 29 of 30 rejected subscriptions
+     * were answered twice. Before #320 only {@code onNext()} counted the latch down, so a stream
+     * that ended before its first response held the waiting worker for the full minute.
+     *
+     * <p>After the first response nobody is waiting, and the caller enqueues its job as before.
+     * gRPC delivers one call's callbacks one at a time, so the latch count read here cannot
+     * change under it except by the wait timing out, and a waiter that timed out has already
+     * sent its own reject and shut the monitor down.
+     */
+    private boolean releaseAckWaitIfPending(String errorMsg) {
+        if (ackLatch.getCount() == 0) {
+            return false;
+        }
+        isError.set(true);
+        errorMessageList.add(errorMsg);
+        ackLatch.countDown();
+        return true;
+    }
+
     @Override
     public void onError(Throwable throwable) {
-        logger.debug(
+        logger.error(
                 "onError unexpected grpc error for id: {} msg: {}",
                 this.hashCode(),
-                throwable.getMessage());
+                throwable.getMessage(),
+                throwable);
+        if (releaseAckWaitIfPending("unexpected grpc error in subscribeData() response stream")) {
+            return;
+        }
         final EventMonitorSubscribeDataResponseJob job =
                 new EventMonitorSubscribeDataResponseJob(eventMonitor, true, false);
         handler.addJob(job);
@@ -119,6 +158,9 @@ public class EventMonitorSubscribeDataResponseObserver implements StreamObserver
         logger.debug(
                 "onCompleted() response stream closed for id: {}",
                 this.hashCode());
+        if (releaseAckWaitIfPending("subscribeData() response stream unexpectedly closed")) {
+            return;
+        }
         final EventMonitorSubscribeDataResponseJob job =
                 new EventMonitorSubscribeDataResponseJob(eventMonitor, false, true);
         handler.addJob(job);

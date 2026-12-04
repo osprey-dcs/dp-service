@@ -35,6 +35,11 @@ public class DeleteConfigurationActivationJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing DeleteConfigurationActivationJob id: {}", responseObserver.hashCode());
 

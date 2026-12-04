@@ -44,8 +44,8 @@ public class QueryAnnotationsDispatcher extends Dispatcher {
         // findCalculations() per annotation.  Callers fetch content with queryDataSets() over the ids
         // gathered across the page, or getCalculations().
         // A malformed stored document must produce a reportable error, never an unchecked throw: an
-        // escaped exception is swallowed by QueueHandlerBase's worker and the caller's response
-        // stream hangs until deadline with nothing sent.
+        // escaped exception ends the caller's call with a bare INTERNAL status (#320; before
+        // that, the stream hung until its deadline with nothing sent).
         try {
             for (AnnotationDocument annotationDocument : queryResult.getDocuments()) {
                 annotationsResultBuilder.addAnnotations(annotationDocument.toAnnotation());

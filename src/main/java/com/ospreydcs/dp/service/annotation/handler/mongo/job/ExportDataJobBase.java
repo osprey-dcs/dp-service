@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.annotation.handler.mongo.job;
 
+import io.grpc.stub.StreamObserver;
 import com.mongodb.client.MongoCursor;
 import com.ospreydcs.dp.grpc.v1.annotation.DataBlock;
 import com.ospreydcs.dp.grpc.v1.common.CalculationsSpec;
@@ -89,6 +90,11 @@ public abstract class ExportDataJobBase extends HandlerJob {
             CalculationsDocument calculationsDocument,
             Map<String, CalculationsSpec.ColumnNameList> frameColumnNamesMap,
             String serverFilePath);
+
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return handlerRequest.responseObserver;
+    }
 
     /**
      * This is the common driver for the export job class hierarchy.  It retrieves the dataset and calculations objects
@@ -260,8 +266,9 @@ public abstract class ExportDataJobBase extends HandlerJob {
         } catch (RuntimeException ex) {
             // D28 validation stops new count-mismatched calculations writes, but a column stored
             // before that validation still indexes out of bounds during tabular assembly — an
-            // unchecked throw here escapes to QueueHandlerBase, which swallows it, and the
-            // caller's stream hangs with no response (#248 plan finding 5 / D33)
+            // unchecked throw here escapes to QueueHandlerBase's worker, and the caller gets a
+            // bare INTERNAL status (#320; a hang before that) in place of this error response
+            // (#248 plan finding 5 / D33)
             final String errorMsg = "unexpected exception exporting data: " + ex.getMessage();
             logger.error("{} id: {}", errorMsg, this.handlerRequest.responseObserver.hashCode(), ex);
             this.dispatcher.handleError(errorMsg);

@@ -103,4 +103,12 @@ public class IngestionStreamHandler extends QueueHandlerBase implements Ingestio
         this.eventMonitorManager.terminateMonitor(eventMonitor);
     }
 
+    @Override
+    public void terminateEventMonitorWithoutCompleting(EventMonitor eventMonitor) {
+        logger.debug(
+                "terminateEventMonitorWithoutCompleting id: {}",
+                eventMonitor.responseObserver.hashCode());
+        this.eventMonitorManager.terminateMonitorWithoutCompleting(eventMonitor);
+    }
+
 }

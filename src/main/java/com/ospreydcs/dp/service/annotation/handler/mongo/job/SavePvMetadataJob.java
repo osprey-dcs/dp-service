@@ -33,6 +33,11 @@ public class SavePvMetadataJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing SavePvMetadataJob id: {}", responseObserver.hashCode());
 

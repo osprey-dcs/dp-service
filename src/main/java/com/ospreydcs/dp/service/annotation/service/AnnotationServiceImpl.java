@@ -211,8 +211,8 @@ public class AnnotationServiceImpl extends DpAnnotationServiceGrpc.DpAnnotationS
 
     /**
      * True when any entry is not a parseable ObjectId hex string.  An unvalidated id would throw
-     * IllegalArgumentException from the ObjectId constructor inside the worker thread, where
-     * QueueHandlerBase swallows it and the caller's response stream hangs until deadline.
+     * IllegalArgumentException from the ObjectId constructor inside the worker thread and escape
+     * the job: a bare INTERNAL status since #320, a hang until deadline before it, never a reject.
      */
     private static boolean containsInvalidObjectId(List<String> ids) {
         return ids.stream().anyMatch(id -> !ObjectId.isValid(id));

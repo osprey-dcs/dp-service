@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.query.handler.mongo.job;
 
+import io.grpc.stub.StreamObserver;
 import com.ospreydcs.dp.service.common.handler.HandlerJob;
 import com.ospreydcs.dp.service.query.handler.QueryTelemetry;
 import com.ospreydcs.dp.service.query.handler.model.ResolvedQuery;
@@ -34,14 +35,19 @@ public class QueryV2Job extends HandlerJob {
         this.telemetry = telemetry;
     }
 
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return dispatcher.responseObserver();
+    }
+
     /**
      * {@inheritDoc}
      *
      * <p>The telemetry completion is in a {@code finally} so that a request is recorded even when
-     * the dispatcher throws. That escape is the hang documented throughout CLAUDE.md -- the worker
-     * swallows the exception, the dispatcher never answers, and the caller's stream stays open
-     * until it times out. The metrics cannot prevent it, but completing here means it is at least
-     * visible, and the {@code catch} classifies it: the request appears in
+     * the dispatcher throws. That escape was the hang documented throughout CLAUDE.md -- the
+     * dispatcher never answers, and until #320 the caller's stream stayed open until it timed
+     * out; the worker now ends it with {@code INTERNAL}. Completing here makes the failure
+     * visible in the dp metrics, and the {@code catch} classifies it: the request appears in
      * {@code dp.query.requests} as an <em>error</em> rather than carrying the default outcome of
      * success, which is what it silently did before.
      */
@@ -52,9 +58,9 @@ public class QueryV2Job extends HandlerJob {
         try {
             dispatcher.executeAndDispatch(resolvedQuery, mongoClient);
         } catch (RuntimeException | Error e) {
-            // Classify before completing. The worker swallows whatever escapes here, so without
-            // this the request -- which never sent a response and left the caller's stream hanging
-            // -- would be recorded with the telemetry's default outcome of success. Error too
+            // Classify before completing. Whatever escapes here goes to the worker, which ends
+            // the caller's call with INTERNAL (#320) and knows nothing of the telemetry, so without
+            // this the request would be recorded with its default outcome of success. Error too
             // (#314): the worker now survives a non-fatal one, so a recurring StackOverflowError
             // or NoClassDefFoundError would otherwise be counted as a stream of successes.
             telemetry.markFailedWithException();

@@ -412,6 +412,24 @@ saturation is `workers.active` pinned at `workers.max` with `queue.wait` climbin
 
 `workers.active` nets to zero even when a job throws.
 
+**A job that fails without answering its caller shows as `grpc_status="INTERNAL"`.** When a
+throwable escapes a job, the service ends that call with the status `INTERNAL` (before, the call
+stayed open until the client timed out, and the only trace was a log line). Every such call is an
+unhandled failure in the service, so any sustained rate is worth an alert:
+
+```promql
+sum by (grpc_method) (
+  rate(grpc_server_call_duration_seconds_count{grpc_status="INTERNAL"}[5m])
+)
+```
+
+The status description, and the service log line `<Job> threw out of execute()`, name the job
+and the exception. No `dp.*` metric counts these separately. For a query, the request is also
+counted once in `dp_query_requests_total{dp_outcome="error"}`, together with the errors the
+service classified itself, which arrive as `grpc_status="OK"` with an error payload. An ingestion
+request has been acknowledged before its job runs, so its call is not affected; it is counted in
+`dp_ingest_requests_total{dp_outcome="error"}`.
+
 ### Startup and schema migration metrics (all services)
 
 A service binds its ports first and initializes afterwards, and initialization includes any

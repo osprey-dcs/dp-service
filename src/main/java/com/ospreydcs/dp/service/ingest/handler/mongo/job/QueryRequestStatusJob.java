@@ -34,6 +34,11 @@ public class QueryRequestStatusJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
 
         logger.debug("executing QueryRequestStatusJob id: {}", this.responseObserver.hashCode());

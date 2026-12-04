@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.query.handler.mongo.dispatch;
 
+import io.grpc.stub.StreamObserver;
 import com.mongodb.client.MongoCursor;
 import com.ospreydcs.dp.service.common.handler.Dispatcher;
 import com.ospreydcs.dp.service.common.mongo.TimedMongoCursor;
@@ -45,4 +46,10 @@ public abstract class QueryV2Dispatcher extends Dispatcher {
             telemetry.addCursorTime(timedCursor.elapsedNanos(), timedCursor.documentCount());
         }
     }
+
+    /**
+     * The caller's response stream, for {@code QueryV2Job.responseObserver()} (issue #320): the
+     * job does not hold its observer, its dispatcher does.
+     */
+    public abstract StreamObserver<?> responseObserver();
 }

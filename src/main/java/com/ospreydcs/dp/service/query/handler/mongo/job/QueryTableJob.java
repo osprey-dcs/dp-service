@@ -34,6 +34,11 @@ public class QueryTableJob extends HandlerJob {
         this.dispatcher = new QueryTableDispatcher(responseObserver, this.request, telemetry);
     }
 
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
     /** See {@code QueryDataJob.execute()} for the db-stage and finally-completion rationale. */
     public void execute() {
         logger.debug("executing QueryTableJob id: {}", this.responseObserver.hashCode());
@@ -45,8 +50,8 @@ public class QueryTableJob extends HandlerJob {
             logger.debug("dispatching QueryTableJob id: {}", this.responseObserver.hashCode());
             dispatcher.handleResult(cursor);
         } catch (RuntimeException | Error e) {
-            // See QueryV2Job: the worker swallows this, so classify it before complete() records
-            // the request with its default outcome of success.
+            // See QueryV2Job: the job sent no response, so classify it before complete() records
+            // the request with its default outcome of success. The worker answers the caller.
             telemetry.markFailedWithException();
             throw e;
         } finally {

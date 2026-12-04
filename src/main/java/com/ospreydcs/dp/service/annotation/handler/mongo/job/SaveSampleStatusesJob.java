@@ -34,6 +34,11 @@ public class SaveSampleStatusesJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing SaveSampleStatusesJob id: {}", responseObserver.hashCode());
 

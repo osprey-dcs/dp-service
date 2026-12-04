@@ -23,7 +23,8 @@ Each service follows a consistent architecture:
 1. **gRPC Server**: Entry point extending `GrpcServerBase`; `main()` is `server.run()` (#293)
 2. **Service Implementation**: Implements gRPC service methods, extends protobuf-generated stubs
 3. **Handler**: Manages request queue and worker threads, extends `QueueHandlerBase`
-4. **Jobs**: Process individual requests asynchronously, extend `HandlerJob`
+4. **Jobs**: Process individual requests asynchronously, extend `HandlerJob`, and implement
+   `responseObserver()` so that the worker can end the caller's call if the job throws (#320)
 5. **Database Client**: MongoDB interface for persistence operations
 6. **Dispatchers**: Send responses back to clients, extend `Dispatcher`
 
@@ -96,11 +97,100 @@ worker permanently. The invariants:
 The handler registers no JVM shutdown hook of its own; `GrpcServerBase.stopServer()` stops it,
 after the server has drained (#293, see Startup: Bind First, Initialize in the Background).
 
-A non-fatal throwable out of a job still leaves the caller's stream unanswered; surviving it only
-keeps the worker. `QueueHandlerBaseWorkerSurvivalTest` pins the survival (including a throw while
-reporting) and the classification;
-`testErrorRethrownByCursorCloseIsNotMaskedAsSelfSuppression` pins the close;
+`QueueHandlerBaseWorkerSurvivalTest` pins the survival (including a throw while reporting) and
+the classification; `testErrorRethrownByCursorCloseIsNotMaskedAsSelfSuppression` pins the close;
 `QueryJobThrowableClassificationTest` pins the job outcome.
+
+### A Job That Throws Is Answered with a Status (issue #320)
+
+Surviving a throwable keeps the worker; it does not tell the caller. Until #320 the caller's call
+stayed open until the client's own timeout (60 s in the Java client), and this file records that
+hang being fixed one site at a time. Now the worker, after a non-fatal throwable, ends the call
+with the gRPC status `INTERNAL` (`JobFailureResponder`, `common/handler`). The invariants:
+
+- **A status, not the method's error response.** `Dispatcher` is an empty class and every method's
+  error response is a different generated type, so a per-method answer is one implementation per
+  job class plus answered-already state in each dispatcher. A status is one piece of code for
+  every job type. `ReadinessGate` (#293) is the precedent. **This is the floor, not the
+  mechanism**: a job that can classify its failure still catches it and sends its method's
+  `ExceptionalResult`, and every catch this file asks for elsewhere (the `cursor()` catches,
+  `SampleRowMerger`'s wrapping, `ExportDataJobBase`'s two) stays. An escape is now an
+  unclassified `INTERNAL` naming the job and the throwable, which is still worse than the
+  method's own error or reject.
+- **The call records whether it was answered.** Measured on grpc 1.65.1: `onError()` on a call
+  the job already completed throws `IllegalStateException` and reaches no client; after `onNext()`
+  without `onCompleted()` it ends the call with the status; on a cancelled call it returns
+  normally, with or without a cancel handler, unlike `onNext()` (#326). So there is no
+  answered-already flag and no cancellation check. `JobFailureResponderTest` pins each row
+  against a Netty server.
+- **`HandlerJob.responseObserver()` is abstract on purpose.** A job type does not compile until
+  its author has said where its caller is. A default of null would make the safety net opt-in.
+  Null is right only for `IngestDataJob`, whose caller was acknowledged on enqueue.
+- **`releaseOnFailure()` runs before the status and must not close the call.** It releases what
+  the handler registered before it enqueued the job. For the three subscription jobs that is the
+  monitor, through `shutdownWithoutCompleting()`: `requestShutdown()` would complete the call
+  with OK and the client would see a subscription that ended normally. The order is for the
+  flag. Every send on a monitor is gated on its `shutdownRequested`, so setting it first means
+  no publisher starts a send on a call the status has closed; in the other order an unrelated
+  `IngestDataJob` publishing to that monitor throws `IllegalStateException`. Both shutdowns
+  share one compare-and-set, so a later `requestShutdown()` does not complete a closed call.
+  The managers' `terminateMonitorWithoutCompleting()` shuts the monitor down **before** testing
+  the manager's own `shutdownRequested`, which `SourceMonitorManager.terminateMonitor()` returns
+  early on. For `QueryDataJob` the hook closes the `queryDataBidiStream` dispatcher's cursor:
+  that cursor is otherwise closed from the request observer's callbacks, and a call the server
+  ends does not reach them (measured, `testServerSideCloseOfABidiCallDoesNotReachTheRequestObserver`).
+- **A fatal error is not answered.** The process halts; an `onError()` first would allocate on an
+  exhausted heap and delay it.
+- **Nothing in the worker's catch may throw**, as before. The release hook, the description and
+  `onError()` are each under their own `catch (Throwable)`, and a non-fatal throw from one does
+  not stop the next: a release that throws is logged and the status is still sent.
+- **The description is bounded in bytes of UTF-8, not characters** (`MAX_DESCRIPTION_UTF8_BYTES`,
+  1,024). gRPC percent-encodes it in the `grpc-message` trailer, three bytes for each byte
+  outside printable ASCII, and a client refuses trailers over its metadata limit (8 KiB in
+  grpc-java). Measured: an oversized description, and equally 1,024 euro signs, reaches the
+  client as `INTERNAL: RST_STREAM closed stream. HTTP/2 error code: PROTOCOL_ERROR`, with
+  nothing of what failed. It passes through `SecretRedactor`, whose userinfo pattern is greedy
+  and can redact more of a free-form message than the credentials; that is the safe direction.
+- **A discarded job gets the same two steps, with `UNAVAILABLE`.** `enqueueJob()` on an interrupt
+  calls `discarded()`, `releaseOnFailure()` and the responder, in that order, each step under
+  `catch (Throwable)` as on the worker, with a fatal error going to the exit hook. It happens
+  only during shutdown, so the request was never attempted and a retry is correct.
+- **A throw while handling one `subscribeDataEvent` message ends the subscription.** Before, the
+  message was dropped and the subscription went on with a gap the client could not see.
+- **An error on the internal `subscribeData` stream releases the acknowledgment wait.**
+  `EventMonitorSubscribeDataResponseObserver.onError()` and `onCompleted()` record the error and
+  count `ackLatch` down. Only `onNext()` did, so a stream that ended before its first response
+  (the readiness gate's `UNAVAILABLE`, or since #320 a failed `SubscribeDataJob`) held an
+  ingestion-stream worker for a minute. **While that wait is pending they enqueue no error job,
+  and neither does `onNext()` for a first response that is an exceptional result** (the
+  ingestion service's reject for a PV it does not hold, the usual failure): the waiting
+  `SubscribeDataEventJob` sends the reject and is the only reporter. With both, two workers
+  passed the monitor's send gate together and the subscriber got a reject and an error for one
+  failure (PR #341 reviews; measured at 29 of 30 rejected subscriptions). All three callbacks go
+  through `releaseAckWaitIfPending()`; a new way for that stream to fail before its first
+  response owes the same. After the first response nobody is waiting and the job is enqueued as
+  before. **Both tests of this depend on a worker being idle to take the second reporter's
+  job**: `testSubscriptionWhoseInternalCallFailsIsRejectedPromptly` failed on every run made by
+  itself and passed with its class, and `testSubscriptionWhoseInternalCallIsRejectedIsToldOnce`
+  passed without the fix until its subscriptions were started one at a time. Run a new test of
+  a race both ways, and with the fix removed.
+- **No new metric.** In a deployed service these are `grpc_status="INTERNAL"` on gRPC's own
+  server metrics (`doc/metrics.md`). The query jobs still mark `dp.outcome=error` before they
+  rethrow, once.
+
+**The subscription observers have several writers, and this does not fix that.**
+`SourceMonitor.publishDataBucket()` runs on every ingestion worker with no lock, an
+`EventMonitor` sends from several workers and its flush thread, and `safeToSendResponse()` is a
+check followed by an act. A send that passed the check before the flag was set can still reach a
+closed call. Serializing the sends with the shutdown is osprey-dcs/dp-service#340.
+
+The teardown of an `EventMonitor` waits up to 5 s on each of two schedulers, so its status can be
+delayed by that much; they are normally idle.
+
+Tests: `JobFailureResponderTest` (the call states, the description, the two measurements),
+`QueueHandlerBaseWorkerSurvivalTest` (order, a release or an `onError()` that throws, fatal,
+discard), `JobFailureThroughHandlersTest` (each real handler over a client that throws),
+`EventMonitorFailureTest` and `SourceMonitorFailureTest` (the monitors).
 
 ## Multi-Project Structure
 The Data Platform consists of two related projects:
@@ -286,8 +376,9 @@ The Annotation Service includes a format-specific export framework:
   calculations column the exception's pvName slot carries "frameName/columnName". Independently,
   `ExportDataJobBase.execute()` wraps `exportData_()` in a `RuntimeException` catch dispatched as
   an error — a column stored before D28's count validation can still throw unchecked during
-  assembly, and an escaped exception is swallowed by `QueueHandlerBase`, hanging the caller's
-  stream.
+  assembly, and an escaped exception reached `QueueHandlerBase`'s worker, hanging the caller's
+  stream. Since #320 an escape ends the call with an unclassified `INTERNAL`; the catch is what
+  keeps it the method's own error response.
 - **HDF5 calculations columns are self-describing (D32).** `writeCalculations` writes each
   column's protobuf bytes plus a `dataColumnEncoding` tag (`"proto:" + <proto message simple
   name>`), the scheme bucket data has always used. Files from earlier builds carry no tag on
@@ -342,6 +433,8 @@ AnnotationServiceImpl (gRPC stub override)
 
 **Step 5 — Job** (`annotation/handler/mongo/job/XxxJob.java`)
 - Extend `HandlerJob`; validation in `execute()` (fail-fast), then mongoClient call, then dispatch
+- Implement `responseObserver()`, returning the request's observer (#320; see A Job That Throws Is
+  Answered with a Status)
 
 **Step 6 — Handler** (`annotation/handler/mongo/MongoAnnotationHandler.java`)
 - Add method to `AnnotationHandlerInterface`; implement in `MongoAnnotationHandler` using `executeJob(job)`
@@ -472,7 +565,8 @@ invariants that outlive the ticket:
   client call, via the shared `AnnotationValidationUtility.validateRequiredObjectId()` (blank check
   + `ObjectId.isValid()`) — new id-keyed jobs (Phase 4 patch included) must call it rather than
   hand-rolling the block. Unvalidated, the `ObjectId` constructor throws `IllegalArgumentException`
-  inside the worker thread, where `QueueHandlerBase` swallows it and the caller's stream hangs.
+  inside the worker thread, where it escapes the job: a hang before #320, an unclassified
+  `INTERNAL` since, and in neither case the reject the client is owed.
   `validateSaveAnnotationRequest` applies the same check to `dataSetIds`/`annotationIds` entries.
   (The save methods' *internal* lookups still classify a malformed id as error — documented
   divergence, predating Phase 2.)
@@ -593,7 +687,7 @@ drift and the overflow.
 **queryDataSets/queryAnnotations reject blank criterion entries** (`RESULT_STATUS_REJECT`) rather
 than dropping them — a dropped blank entry turns the criterion into a silent match-all (#243 class),
 and a malformed `IdCriterion` ObjectId would otherwise throw `IllegalArgumentException` inside the
-worker thread, where `QueueHandlerBase` swallows it and the caller's stream hangs with no response.
+worker thread and escape the job (a hang before #320, an unclassified `INTERNAL` since, never the reject).
 Validation in `AnnotationServiceImpl` checks `ObjectId.isValid()` on ids and rejects blank entries in
 every criterion value list; `MongoSyncAnnotationClient` then builds filters without re-filtering,
 via the shared `MongoQueryFilterBuilder` helpers. (The pvMetadata/configuration queries instead rely
@@ -866,14 +960,14 @@ missing from the result, not an error — so the invariants below are load-beari
 - **That driver error only reaches the caller because every retrieval method catches it.** The find
   is issued by `cursor()`, so a `MongoException` — a missing hinted index on every call, or an
   outage on any call — is thrown there, not at first iteration. Uncaught it escapes the job into
-  `QueueHandlerBase`'s worker, which logs it and takes the next job: `dispatcher.handleResult()`
-  never runs and the caller's stream stays open until it times out, with no error ever sent. So
-  every bucket retrieval method wraps `cursor()` and returns the null cursor that each dispatcher
+  `QueueHandlerBase`'s worker: `dispatcher.handleResult()` never runs, and until #320 the
+  caller's stream stayed open until it timed out, with no error ever sent (it now ends with an
+  unclassified `INTERNAL`). So every bucket retrieval method wraps `cursor()` and returns the null cursor that each dispatcher
   turns into an error response. The V1 `executeBucketDocumentQuery` lacked that catch when the hint
   landed, which made #271's "fails loudly" trade a hang on `queryData`/`queryTable`/data-block
   export; `MongoSyncQueryClientMissingIndexTest` pins all four paths. A new bucket query method
-  owes the same catch — a throw here is strictly worse than a misclassified failure, because the
-  caller gets nothing at all.
+  owes the same catch — a throw here is worse than a misclassified failure: the caller gets a
+  bare status in place of the method's error response, and before #320 got nothing at all.
 
 Schema migration v5 (`V5SeedPvStatsMaxBucketSpan`) seeds `pvStats` from the existing archive in one
 `$group`/`$merge` pipeline (`$max` on match, so re-runs and concurrent upgraded ingestion are safe)
@@ -1064,8 +1158,8 @@ issued when the cursor is opened, but the driver fetches later batches *during i
 happens inside `SampleRowMerger`, not in the retrieval method. So a `getMore`
 against a failed-over server, or a connection dropped mid-cursor, surfaces as an unchecked
 `MongoException` there rather than as the null cursor the open path returns. The dispatchers catch
-only `DpException`, so uncaught it escapes into `QueueHandlerBase`'s worker and the caller's stream
-hangs with no response — the same class of defect as the missing `cursor()` catch, and the reason
+only `DpException`, so uncaught it escapes into `QueueHandlerBase`'s worker (the caller's stream
+hung with no response before #320, and gets an unclassified `INTERNAL` since) — the same class of defect as the missing `cursor()` catch, and the reason
 `SampleRowMerger.nextRow()` wraps everything it does. `testMidReadCursorFailureIsReportedAsAnError`
 pins it.
 
@@ -1382,8 +1476,9 @@ outlives its job. A second recording would double-count the request in every his
 an inflated request rate that still looks plausible, so no test would catch it.
 
 **An unchecked throw out of a job must be classified before `complete()` runs.** `outcome` defaults
-to `success`, so the escape documented throughout this file — the worker swallows the throwable, the
-dispatcher never answers, the caller's stream hangs until it times out — was recorded as a
+to `success`, so the escape documented throughout this file — the throwable reaches the worker, the
+dispatcher never answers, and the caller's stream hung until it timed out (it is ended with
+`INTERNAL` since #320) — was recorded as a
 *successful* request with a full set of stage histograms, leaving the error rate flat for precisely
 the requests that failed hardest. All three query jobs therefore `catch (RuntimeException)`, call
 `telemetry.markFailedWithException()`, and rethrow. That method does not overwrite an outcome

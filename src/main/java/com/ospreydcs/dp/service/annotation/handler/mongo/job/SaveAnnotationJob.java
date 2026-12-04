@@ -45,6 +45,11 @@ public class SaveAnnotationJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
 
         logger.debug("executing SaveAnnotationJob id: {}", this.responseObserver.hashCode());

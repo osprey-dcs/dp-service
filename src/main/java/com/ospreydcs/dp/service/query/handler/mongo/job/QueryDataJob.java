@@ -6,6 +6,7 @@ import com.ospreydcs.dp.service.common.handler.HandlerJob;
 import com.ospreydcs.dp.service.query.handler.QueryTelemetry;
 import com.ospreydcs.dp.service.query.handler.mongo.client.MongoQueryClientInterface;
 import com.ospreydcs.dp.service.query.handler.mongo.dispatch.QueryDataAbstractDispatcher;
+import com.ospreydcs.dp.service.query.handler.mongo.dispatch.QueryDataBidiStreamDispatcher;
 import io.grpc.stub.StreamObserver;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -35,6 +36,24 @@ public class QueryDataJob extends HandlerJob {
         this.telemetry = telemetry;
     }
 
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    /**
+     * Closes the cursor a {@code queryDataBidiStream} dispatcher keeps across calls (issue #320).
+     * Nothing else would: the dispatcher closes it when it is exhausted or when the client
+     * cancels or half-closes, and the call the worker is about to end with a status does neither.
+     * The other dispatchers hold no cursor once {@code execute()} has returned.
+     */
+    @Override
+    protected void releaseOnFailure() {
+        if (dispatcher instanceof QueryDataBidiStreamDispatcher bidiDispatcher) {
+            bidiDispatcher.close();
+        }
+    }
+
     /**
      * Runs the query and dispatches its result, with the {@code db} stage measured around the
      * retrieval call and the telemetry completed in a {@code finally} (see {@code QueryV2Job} for
@@ -55,8 +74,8 @@ public class QueryDataJob extends HandlerJob {
             logger.debug("dispatching QueryJob id: {}", this.responseObserver.hashCode());
             dispatcher.handleResult(cursor);
         } catch (RuntimeException | Error e) {
-            // See QueryV2Job: the worker swallows this, so classify it before complete() records
-            // the request with its default outcome of success.
+            // See QueryV2Job: the job sent no response, so classify it before complete() records
+            // the request with its default outcome of success. The worker answers the caller.
             telemetry.markFailedWithException();
             throw e;
         } finally {

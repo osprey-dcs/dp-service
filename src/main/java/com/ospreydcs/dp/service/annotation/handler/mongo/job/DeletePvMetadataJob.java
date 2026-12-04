@@ -32,6 +32,11 @@ public class DeletePvMetadataJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing DeletePvMetadataJob id: {}", responseObserver.hashCode());
 

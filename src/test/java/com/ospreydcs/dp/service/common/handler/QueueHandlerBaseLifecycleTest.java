@@ -69,6 +69,11 @@ public class QueueHandlerBaseLifecycleTest {
     /** A job that runs when released, and counts its runs. */
     private static class TestJob extends HandlerJob {
 
+        @Override
+        protected io.grpc.stub.StreamObserver<?> responseObserver() {
+            return null; // a test job with no caller
+        }
+
         final CountDownLatch started = new CountDownLatch(1);
         final CountDownLatch release;
         final AtomicInteger runs = new AtomicInteger();
@@ -191,6 +196,11 @@ public class QueueHandlerBaseLifecycleTest {
             int id = 0;
             while (producing.get() && !Thread.currentThread().isInterrupted()) {
                 handler.enqueueJob(new HandlerJob() {
+                    @Override
+                    protected io.grpc.stub.StreamObserver<?> responseObserver() {
+                        return null; // a test job with no caller
+                    }
+
                     @Override
                     public void execute() {
                         try {
