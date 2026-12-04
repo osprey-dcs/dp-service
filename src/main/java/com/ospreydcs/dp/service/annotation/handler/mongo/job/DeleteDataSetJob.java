@@ -34,6 +34,11 @@ public class DeleteDataSetJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing DeleteDataSetJob id: {}", responseObserver.hashCode());
 

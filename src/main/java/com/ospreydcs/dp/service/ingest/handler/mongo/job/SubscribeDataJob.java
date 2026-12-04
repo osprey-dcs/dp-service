@@ -61,6 +61,20 @@ public class SubscribeDataJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    /**
+     * Releases the {@code SourceMonitor} the handler registered before it enqueued this job
+     * (issue #320), without completing the call the worker is about to end with a status.
+     */
+    @Override
+    protected void releaseOnFailure() {
+        manager.terminateMonitorWithoutCompleting(monitor);
+    }
+
+    @Override
     public void execute() {
         
         logger.debug("executing SubscribeDataJob id: {}", this.responseObserver.hashCode());

@@ -190,6 +190,13 @@ public class QueryDataBidiStreamDispatcher extends QueryDataAbstractDispatcher {
         sendNextResponse(cursor);
     }
 
+    /**
+     * Closes the cursor, if one was assigned and is still open. Called when the client cancels or
+     * half-closes, and by {@code QueryDataJob.releaseOnFailure()} when the job throws (issue
+     * #320): the worker then ends the call, and a call the server ends does not reach the request
+     * observer whose callbacks are the other route here. A job can fail before any cursor was
+     * assigned, hence the null test.
+     */
     public void close() {
         if (cursorClosed.get()) {
             return;
@@ -197,8 +204,10 @@ public class QueryDataBidiStreamDispatcher extends QueryDataAbstractDispatcher {
         synchronized (cursorLock) {
             // mongo cursor is not thread safe so synchronize access
             this.cursorClosed.set(true);
-            this.mongoCursor.close();
-            this.mongoCursor = null;
+            if (this.mongoCursor != null) {
+                this.mongoCursor.close();
+                this.mongoCursor = null;
+            }
         }
     }
 

@@ -32,6 +32,11 @@ public class QueryPvMetadataJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing QueryPvMetadataJob id: {}", responseObserver.hashCode());
 

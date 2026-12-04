@@ -43,6 +43,11 @@ public class RegisterProviderJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
 
         // upsert ProviderDocument (update existing document or create new one)

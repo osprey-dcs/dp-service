@@ -35,6 +35,11 @@ public class GetCalculationsJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing GetCalculationsJob id: {}", responseObserver.hashCode());
 

@@ -69,27 +69,43 @@ public abstract class QueueHandlerBase {
 
     /**
      * Enqueues a job for the worker pool, blocking while the queue is full. Shared so the
-     * interrupt handling lives in one place: on interrupt the job is dropped — the caller's
-     * response stream is never answered, acceptable only because the interrupt reaches this
-     * thread during shutdown, when the stream is being torn down anyway — and the interrupt
-     * flag is restored for the caller.
+     * interrupt handling lives in one place. On interrupt, which reaches this thread only during
+     * shutdown, the job is dropped: its telemetry is recorded ({@code discarded()}), what the
+     * handler registered for it is released ({@code releaseOnFailure()}), and its caller's call is
+     * ended with {@code UNAVAILABLE} (#320), in that order. The interrupt flag is restored for
+     * the caller.
+     *
+     * <p>The enqueueing thread is the gRPC thread of the call being ended for every job type but
+     * {@code EventMonitorSubscribeDataResponseJob}, which is enqueued from the callback thread of
+     * the internal {@code subscribeData} client call and ends the {@code subscribeDataEvent}
+     * client's call.
      */
     protected void enqueueJob(HandlerJob job, int jobId) {
         logger.debug("adding {} id: {} to queue", job.getClass().getSimpleName(), jobId);
         try {
             requestQueue.put(job);
         } catch (InterruptedException e) {
-            logger.error("InterruptedException adding {} id: {} to requestQueue, job dropped",
-                    job.getClass().getSimpleName(), jobId, e);
-            // Record the drop before restoring the interrupt: execute() will never run, so this is
-            // the only chance to account for a request that is about to disappear without a
-            // response.
             try {
-                job.discarded();
-            } catch (RuntimeException ex) {
-                logger.error("error recording discarded job telemetry: {}", ex.getMessage(), ex);
+                logger.error("InterruptedException adding {} id: {} to requestQueue, job dropped",
+                        job.getClass().getSimpleName(), jobId, e);
+                // Record the drop first: execute() will never run, so this is the only chance to
+                // account for the request.
+                try {
+                    job.discarded();
+                } catch (RuntimeException ex) {
+                    logger.error("error recording discarded job telemetry: {}", ex.getMessage(), ex);
+                }
+                try {
+                    job.releaseOnFailure();
+                } catch (RuntimeException ex) {
+                    logger.error("error releasing discarded job: {}", ex.getMessage(), ex);
+                }
+                final JobFailureResponder.Outcome outcome = JobFailureResponder.respondDiscarded(job);
+                logger.info("discarded {} id: {}: {}",
+                        job.getClass().getSimpleName(), jobId, describeOutcome(outcome, "UNAVAILABLE"));
+            } finally {
+                Thread.currentThread().interrupt();
             }
-            Thread.currentThread().interrupt();
         }
     }
 
@@ -99,7 +115,7 @@ public abstract class QueueHandlerBase {
      * <p>Whatever {@code execute()} throws propagates to {@link QueueWorker#run()}, which decides
      * between logging it and ending the process ({@link #handleWorkerThrowable}). The
      * {@code workers.active} decrement is in a {@code finally} rather than after the call because
-     * a job that throws never dispatches and the worker goes on to the next one: were the
+     * a job that throws goes no further and the worker goes on to the next one: were the
      * decrement on the normal path only, every such escape would leak a permanent +1, and the
      * gauge that is supposed to reveal saturation would eventually read as saturated on an idle
      * service.
@@ -139,20 +155,25 @@ public abstract class QueueHandlerBase {
     }
 
     /**
-     * Handles anything thrown on a worker outside a job's own error handling (#314).
+     * Handles anything thrown on a worker outside a job's own error handling (#314, #320).
      *
-     * <p>A non-fatal throwable is logged and the worker continues. The job never dispatched, so
-     * its caller's stream gets no response -- the failure mode documented throughout CLAUDE.md --
-     * but the worker is not lost with it. A fatal error ({@link #isFatal}) ends the process.
+     * <p>A fatal error ({@link #isFatal}) ends the process, and its caller is not answered: an
+     * {@code onError()} first would allocate on an exhausted heap and delay the halt. For any
+     * other throwable the worker continues, and three things are done for the job, in this order:
+     * it is logged, {@link HandlerJob#releaseOnFailure()} releases what the handler registered
+     * for it, and {@link JobFailureResponder} ends its caller's call with {@code INTERNAL}. Before
+     * #320 the caller got nothing and its call stayed open until the client timed out. Release
+     * comes before the status so that a subscription's monitor is silenced before its call is
+     * closed; see {@code releaseOnFailure()}.
      *
      * <p><b>This method must never throw</b> (PR #318 review): it runs inside the worker's
      * {@code catch}, so anything escaping it ends the worker -- the #314 failure one step later.
-     * Reporting can fail: a throwable's {@code toString()} is arbitrary code, and logging or even
-     * the first {@code getSimpleName()} for a class allocates on an exhausted heap. So every
-     * reporting step is inside a {@code catch (Throwable)}: a fatal error raised while reporting
-     * goes to the exit hook like any other, and a non-fatal one is dropped, since there is nothing
-     * left to report it with. On the fatal path the exit hook is in a {@code finally}, so no
-     * reporting failure can prevent it.
+     * Every step can fail: a throwable's {@code toString()} is arbitrary code, the release hook
+     * is job code, and logging or even the first {@code getSimpleName()} for a class allocates on
+     * an exhausted heap. So each step is inside its own {@code catch (Throwable)}: a fatal error
+     * raised in one goes to the exit hook like any other, and a non-fatal one does not stop the
+     * steps after it. On the fatal path the exit hook is in a {@code finally}, so no reporting
+     * failure can prevent it.
      *
      * @param job the job that was running, or null if the throw came from the queue poll
      */
@@ -163,14 +184,53 @@ public abstract class QueueHandlerBase {
         }
         try {
             logger.error(
-                    "{} threw out of execute(), job dropped without dispatching: {}",
+                    "{} threw out of execute(): {}",
                     jobName(job), throwable.toString(), throwable);
         } catch (Throwable reportingFailure) {
             if (isFatal(reportingFailure)) {
                 reportFatalAndExit(job, reportingFailure);
+                return;
             }
             // non-fatal: dropped, the worker continues
         }
+        if (job == null) {
+            return;
+        }
+        try {
+            job.releaseOnFailure();
+        } catch (Throwable releaseFailure) {
+            if (isFatal(releaseFailure)) {
+                reportFatalAndExit(job, releaseFailure);
+                return;
+            }
+            try {
+                logger.error("{} threw from releaseOnFailure(): {}",
+                        jobName(job), releaseFailure.toString(), releaseFailure);
+            } catch (Throwable reportingFailure) {
+                if (isFatal(reportingFailure)) {
+                    reportFatalAndExit(job, reportingFailure);
+                    return;
+                }
+            }
+        }
+        try {
+            final JobFailureResponder.Outcome outcome = JobFailureResponder.respond(job, throwable);
+            logger.error("{} failed: {}", jobName(job), describeOutcome(outcome, "INTERNAL"));
+        } catch (Throwable respondFailure) {
+            if (isFatal(respondFailure)) {
+                reportFatalAndExit(job, respondFailure);
+            }
+            // non-fatal: dropped, the worker continues
+        }
+    }
+
+    private static String describeOutcome(JobFailureResponder.Outcome outcome, String status) {
+        return switch (outcome) {
+            case ANSWERED -> "the caller was sent " + status;
+            case ALREADY_CLOSED -> "the call was already closed, nothing more was sent";
+            case NO_CALLER -> "the job has no caller to answer";
+            case FAILED -> "the caller could not be sent " + status;
+        };
     }
 
     /** Reports a fatal error as far as the heap allows, then always calls the exit hook. */

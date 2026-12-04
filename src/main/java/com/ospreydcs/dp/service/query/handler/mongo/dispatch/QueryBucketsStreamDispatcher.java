@@ -201,4 +201,9 @@ public class QueryBucketsStreamDispatcher extends AbstractQueryBucketsDispatcher
         responseObserver.onNext(response);
         return true;
     }
+
+    @Override
+    public StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
 }

@@ -493,4 +493,23 @@ public class SourceMonitorManager {
         // then remove SourceMonitor from local data structures
         this.removeMonitor(monitor);
     }
+
+    /**
+     * Terminates a monitor whose subscriber's call is about to be ended with a status (issue
+     * #320): shuts it down without completing the call, then removes it.
+     *
+     * <p>The monitor is shut down <b>before</b> the test of this manager's own
+     * {@code shutdownRequested}, unlike {@link #terminateMonitor}. That test would otherwise skip
+     * the shutdown during {@link #fini()}, the status would close the call with the monitor's flag
+     * unset, and {@code fini()}'s own {@code requestShutdown()} would then complete a closed call.
+     */
+    public void terminateMonitorWithoutCompleting(SourceMonitor monitor) {
+
+        logger.debug("terminateMonitorWithoutCompleting id: {}", monitor.responseObserver.hashCode());
+
+        monitor.shutdownWithoutCompleting();
+
+        // returns without removing when the manager is shutting down, which clears the map itself
+        this.removeMonitor(monitor);
+    }
 }

@@ -1,6 +1,9 @@
 package com.ospreydcs.dp.service.common.handler;
 
 import com.ospreydcs.dp.service.common.telemetry.DpMetrics;
+import com.ospreydcs.dp.service.common.grpc.FakeServerCallStreamObserver;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -52,6 +55,11 @@ public class QueueHandlerBaseWorkerSurvivalTest {
     }
 
     private static class ThrowingJob extends HandlerJob {
+
+        @Override
+        protected io.grpc.stub.StreamObserver<?> responseObserver() {
+            return null; // a test job with no caller
+        }
         private final Throwable toThrow;
         final CountDownLatch started = new CountDownLatch(1);
 
@@ -70,6 +78,11 @@ public class QueueHandlerBaseWorkerSurvivalTest {
     }
 
     private static class MarkerJob extends HandlerJob {
+
+        @Override
+        protected io.grpc.stub.StreamObserver<?> responseObserver() {
+            return null; // a test job with no caller
+        }
         final CountDownLatch started = new CountDownLatch(1);
 
         @Override
@@ -210,5 +223,160 @@ public class QueueHandlerBaseWorkerSurvivalTest {
         assertFalse(QueueHandlerBase.isFatal(new NoClassDefFoundError()));
         assertFalse(QueueHandlerBase.isFatal(new Error()));
         assertFalse(QueueHandlerBase.isFatal(new IllegalStateException()));
+    }
+
+    // ---- issue #320: the caller of a job that throws is answered ----
+
+    /** A job with a caller, which records the order of the worker's two steps. */
+    private static class CallerJob extends HandlerJob {
+        final FakeServerCallStreamObserver<Object> observer = new FakeServerCallStreamObserver<>();
+        final List<String> steps = new CopyOnWriteArrayList<>();
+        private final Throwable toThrow;
+        RuntimeException fromRelease = null;
+
+        CallerJob(Throwable toThrow) {
+            this.toThrow = toThrow;
+        }
+
+        @Override
+        protected StreamObserver<?> responseObserver() {
+            return new StreamObserver<Object>() {
+                @Override public void onNext(Object value) { observer.onNext(value); }
+                @Override public void onCompleted() { observer.onCompleted(); }
+                @Override public void onError(Throwable t) {
+                    steps.add("status");
+                    observer.onError(t);
+                }
+            };
+        }
+
+        @Override
+        protected void releaseOnFailure() {
+            steps.add("release");
+            if (fromRelease != null) {
+                throw fromRelease;
+            }
+        }
+
+        @Override
+        public void execute() {
+            if (toThrow instanceof Error error) {
+                throw error;
+            }
+            throw (RuntimeException) toThrow;
+        }
+    }
+
+    /** With one worker, a marker job starts only once the job before it has been fully handled. */
+    private void runAndAwaitHandling(HandlerJob job) throws InterruptedException {
+        handler.submit(job);
+        final MarkerJob next = new MarkerJob();
+        handler.submit(next);
+        assertTrue("the worker did not take the next job", next.started.await(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testCallerOfAJobThatThrowsIsSentInternalAfterTheRelease() throws InterruptedException {
+        final CallerJob job = new CallerJob(new IllegalStateException("simulated job failure"));
+        runAndAwaitHandling(job);
+        assertEquals(
+                "release comes first: a subscription's monitor is silenced before its call is closed",
+                List.of("release", "status"), job.steps);
+        final Status status = Status.fromThrowable(job.observer.error);
+        assertEquals(Status.Code.INTERNAL, status.getCode());
+        assertEquals(
+                "internal error in CallerJob: java.lang.IllegalStateException: simulated job failure",
+                status.getDescription());
+    }
+
+    @Test
+    public void testCallerIsStillAnsweredWhenTheReleaseThrows() throws InterruptedException {
+        final CallerJob job = new CallerJob(new IllegalStateException("simulated job failure"));
+        job.fromRelease = new IllegalArgumentException("simulated release failure");
+        runAndAwaitHandling(job);
+        assertEquals(List.of("release", "status"), job.steps);
+        assertEquals(Status.Code.INTERNAL, Status.fromThrowable(job.observer.error).getCode());
+    }
+
+    @Test
+    public void testWorkerSurvivesAnObserverThatThrowsFromOnError() throws InterruptedException {
+        final HandlerJob job = new HandlerJob() {
+            @Override
+            protected StreamObserver<?> responseObserver() {
+                return new StreamObserver<Object>() {
+                    @Override public void onNext(Object value) { }
+                    @Override public void onCompleted() { }
+                    @Override public void onError(Throwable t) {
+                        throw new UnsupportedOperationException("simulated onError failure");
+                    }
+                };
+            }
+
+            @Override
+            public void execute() {
+                throw new IllegalStateException("simulated job failure");
+            }
+        };
+        runAndAwaitHandling(job);
+        assertTrue(handler.fatalErrors.isEmpty());
+    }
+
+    /** The process is about to halt: answering would allocate on an exhausted heap and delay it. */
+    @Test
+    public void testCallerOfAJobThatThrowsAFatalErrorIsNotAnswered() throws InterruptedException {
+        final CallerJob job = new CallerJob(new OutOfMemoryError("simulated"));
+        runAndAwaitHandling(job);
+        assertEquals(1, handler.fatalErrors.size());
+        assertTrue("a fatal error must go straight to the exit: " + job.steps, job.steps.isEmpty());
+    }
+
+    /**
+     * A job discarded on an interrupted enqueue never runs, so nothing but the enqueue path can
+     * release what was registered for it or tell its caller. The interrupt comes only during
+     * shutdown, hence {@code UNAVAILABLE}.
+     */
+    @Test
+    public void testDiscardedJobIsReleasedAndItsCallerSentUnavailable() throws InterruptedException {
+        // occupy the only worker, then fill the queue's single slot, so a third enqueue blocks
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch running = new CountDownLatch(1);
+        final HandlerJob blocker = new HandlerJob() {
+            @Override
+            protected StreamObserver<?> responseObserver() {
+                return null; // a test job with no caller
+            }
+
+            @Override
+            public void execute() {
+                running.countDown();
+                try {
+                    release.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        handler.submit(blocker);
+        assertTrue(running.await(10, TimeUnit.SECONDS));
+        handler.submit(new MarkerJob());
+
+        final CallerJob discarded = new CallerJob(new IllegalStateException("never runs"));
+        final boolean[] interruptRestored = new boolean[1];
+        final Thread enqueuer = new Thread(() -> {
+            handler.submit(discarded);
+            interruptRestored[0] = Thread.currentThread().isInterrupted();
+        }, "test-enqueuer");
+        enqueuer.start();
+        Thread.sleep(200);
+        enqueuer.interrupt();
+        enqueuer.join(10_000);
+        release.countDown();
+
+        assertFalse("the enqueue did not return", enqueuer.isAlive());
+        assertTrue("the interrupt flag must be restored for the caller", interruptRestored[0]);
+        assertEquals(List.of("release", "status"), discarded.steps);
+        final Status status = Status.fromThrowable(discarded.observer.error);
+        assertEquals(Status.Code.UNAVAILABLE, status.getCode());
+        assertEquals(JobFailureResponder.DISCARDED_DESCRIPTION, status.getDescription());
     }
 }

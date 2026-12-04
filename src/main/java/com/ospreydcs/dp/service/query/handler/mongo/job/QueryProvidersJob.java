@@ -41,6 +41,11 @@ public class QueryProvidersJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
 
         // execute providers query

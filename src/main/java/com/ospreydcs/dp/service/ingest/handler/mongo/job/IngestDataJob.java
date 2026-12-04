@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.ingest.handler.mongo.job;
 
+import io.grpc.stub.StreamObserver;
 import com.mongodb.client.result.InsertManyResult;
 import com.mongodb.client.result.InsertOneResult;
 import com.ospreydcs.dp.grpc.v1.ingestion.IngestDataRequest;
@@ -43,6 +44,16 @@ public class IngestDataJob extends HandlerJob {
         this.request = request;
         this.mongoClient = mongoClient;
         this.handler = handler;
+    }
+
+    /**
+     * Null: this job has no caller to answer (issue #320). Ingestion acknowledges on enqueue, so
+     * the response has gone out before the job runs, and a job that throws is recorded as
+     * {@code error} in {@code dp.ingest.requests} by the {@code finally} in {@code execute()}.
+     */
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return null;
     }
 
     @Override

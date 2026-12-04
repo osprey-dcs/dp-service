@@ -44,6 +44,11 @@ public class SaveDataSetJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing SaveDataSetJob id: {}", this.responseObserver.hashCode());
         final ResultStatus resultStatus = this.handler.validateSaveDataSetRequest(request);

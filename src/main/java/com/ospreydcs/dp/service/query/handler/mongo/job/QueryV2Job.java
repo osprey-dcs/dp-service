@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.query.handler.mongo.job;
 
+import io.grpc.stub.StreamObserver;
 import com.ospreydcs.dp.service.common.handler.HandlerJob;
 import com.ospreydcs.dp.service.query.handler.QueryTelemetry;
 import com.ospreydcs.dp.service.query.handler.model.ResolvedQuery;
@@ -32,6 +33,11 @@ public class QueryV2Job extends HandlerJob {
         this.dispatcher = dispatcher;
         this.mongoClient = mongoClient;
         this.telemetry = telemetry;
+    }
+
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return dispatcher.responseObserver();
     }
 
     /**

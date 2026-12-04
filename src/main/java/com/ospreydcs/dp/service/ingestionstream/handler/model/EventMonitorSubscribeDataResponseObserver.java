@@ -103,12 +103,27 @@ public class EventMonitorSubscribeDataResponseObserver implements StreamObserver
         handler.addJob(job);
     }
 
+    /**
+     * Records an error and releases {@link #awaitAckLatch()} when the stream ends, by a status or
+     * by completion (issue #320, D10). Only {@code onNext()} used to count the latch down, so a
+     * stream that ended before its first response left {@code SubscribeDataEventJob} waiting out
+     * the full minute on a worker. After the first response the latch is already at zero and the
+     * recorded error is read by nobody, which is harmless.
+     */
+    private void releaseAckWaitWithError(String errorMsg) {
+        isError.set(true);
+        errorMessageList.add(errorMsg);
+        ackLatch.countDown();
+    }
+
     @Override
     public void onError(Throwable throwable) {
-        logger.debug(
+        logger.error(
                 "onError unexpected grpc error for id: {} msg: {}",
                 this.hashCode(),
-                throwable.getMessage());
+                throwable.getMessage(),
+                throwable);
+        releaseAckWaitWithError("unexpected grpc error in subscribeData() response stream");
         final EventMonitorSubscribeDataResponseJob job =
                 new EventMonitorSubscribeDataResponseJob(eventMonitor, true, false);
         handler.addJob(job);
@@ -119,6 +134,7 @@ public class EventMonitorSubscribeDataResponseObserver implements StreamObserver
         logger.debug(
                 "onCompleted() response stream closed for id: {}",
                 this.hashCode());
+        releaseAckWaitWithError("subscribeData() response stream unexpectedly closed");
         final EventMonitorSubscribeDataResponseJob job =
                 new EventMonitorSubscribeDataResponseJob(eventMonitor, false, true);
         handler.addJob(job);

@@ -232,6 +232,14 @@ public class EventMonitor {
         handler.terminateEventMonitor(this);
     }
 
+    /**
+     * As {@link #initiateShutdown()}, for a caller about to end the subscriber's call with a
+     * status (issue #320); see {@link #shutdownWithoutCompleting()}.
+     */
+    public void initiateShutdownWithoutCompleting() {
+        handler.terminateEventMonitorWithoutCompleting(this);
+    }
+
     private Set<String> triggerPvNames() {
         return pvTriggerMap.keySet();
     }
@@ -462,12 +470,39 @@ public class EventMonitor {
         }
     }
 
+    /**
+     * Shuts the monitor down and completes the subscriber's call, unless it is cancelled.
+     */
     public void requestShutdown() {
+        shutdown(true);
+    }
+
+    /**
+     * Shuts the monitor down and leaves the subscriber's call open, for a caller that is about to
+     * end that call with a status (issue #320, {@code HandlerJob.releaseOnFailure()}).
+     * {@link #requestShutdown()} would complete it with OK, and the client would see a
+     * subscription that ended normally.
+     *
+     * <p>The two share one compare-and-set on {@code shutdownRequested}, so whichever is called
+     * first is the only one to act: a {@code requestShutdown()} after this one does not complete
+     * the call, and no {@code onCompleted()} reaches a call a status has closed. Every send is
+     * gated on the same flag ({@code safeToSendResponse()}), which is set before the teardown, so
+     * the flush the buffer manager makes on its way down sends nothing. A send that had already
+     * passed the gate can still reach the call (osprey-dcs/dp-service#340).
+     *
+     * <p>The teardown waits up to 5 s for each of two schedulers to end, so the status that
+     * follows can be delayed by that much. They are normally idle.
+     */
+    public void shutdownWithoutCompleting() {
+        shutdown(false);
+    }
+
+    private void shutdown(boolean completeCall) {
 
         // use AtomicBoolean flag to control cancel, we only need one caller thread cleaning things up
         if (shutdownRequested.compareAndSet(false, true)) {
 
-            logger.debug("requestShutdown id: {}", responseObserver.hashCode());
+            logger.debug("shutdown id: {} completeCall: {}", responseObserver.hashCode(), completeCall);
 
             // terminate subscribeData() subscription
             subscribeDataCallManager.terminateSubscription();
@@ -480,6 +515,10 @@ public class EventMonitor {
             // shutdown TriggeredEventManager
             if (triggeredEventManager != null) {
                 triggeredEventManager.shutdown();
+            }
+
+            if (!completeCall) {
+                return;
             }
 
             // close API response stream

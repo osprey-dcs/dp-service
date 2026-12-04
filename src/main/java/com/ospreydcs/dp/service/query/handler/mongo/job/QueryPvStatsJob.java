@@ -34,6 +34,11 @@ public class QueryPvStatsJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing QueryPvStatsJob id: {}", this.responseObserver.hashCode());
         final MongoCursor<PvMetadataQueryResultDocument> cursor = this.mongoClient.executeQueryPvStats(this.request);

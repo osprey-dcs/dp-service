@@ -34,6 +34,11 @@ public class QueryProviderStatsJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing QueryProviderStatsJob id: {}", this.responseObserver.hashCode());
         final MongoCursor<ProviderMetadataQueryResultDocument> cursor =

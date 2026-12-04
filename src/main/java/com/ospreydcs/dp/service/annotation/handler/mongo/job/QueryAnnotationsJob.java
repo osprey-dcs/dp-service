@@ -36,6 +36,11 @@ public class QueryAnnotationsJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
 
         logger.debug("executing QueryAnnotationsJob id: {}", this.responseObserver.hashCode());

@@ -78,6 +78,21 @@ public class EventMonitorManager {
         this.removeEventMonitor(eventMonitor);
     }
 
+    /**
+     * Terminates a monitor whose subscriber's call is about to be ended with a status (issue
+     * #320): shuts it down without completing the call, then removes it. The shutdown comes
+     * first and does not depend on this manager's own {@code shutdownRequested}.
+     */
+    public void terminateMonitorWithoutCompleting(final EventMonitor eventMonitor) {
+
+        logger.debug("terminateMonitorWithoutCompleting id: {}", eventMonitor.responseObserver.hashCode());
+
+        eventMonitor.shutdownWithoutCompleting();
+
+        // returns without removing when the manager is shutting down
+        this.removeEventMonitor(eventMonitor);
+    }
+
     public void shutdown() {
 
         logger.debug("shutdown");

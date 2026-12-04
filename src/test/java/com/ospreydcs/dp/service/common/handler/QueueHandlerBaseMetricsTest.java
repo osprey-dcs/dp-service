@@ -73,6 +73,11 @@ public class QueueHandlerBaseMetricsTest {
     /** Runs the supplied body, counting down when it is finished either way. */
     private static class TestJob extends HandlerJob {
 
+        @Override
+        protected io.grpc.stub.StreamObserver<?> responseObserver() {
+            return null; // a test job with no caller
+        }
+
         private final Runnable body;
         private final CountDownLatch finished = new CountDownLatch(1);
 
@@ -119,6 +124,11 @@ public class QueueHandlerBaseMetricsTest {
      * latch releases, so it is still counted there; a gauge assertion has to poll past it.
      */
     private static class BarrierJob extends HandlerJob {
+
+        @Override
+        protected io.grpc.stub.StreamObserver<?> responseObserver() {
+            return null; // a test job with no caller
+        }
 
         private final CountDownLatch started = new CountDownLatch(1);
 

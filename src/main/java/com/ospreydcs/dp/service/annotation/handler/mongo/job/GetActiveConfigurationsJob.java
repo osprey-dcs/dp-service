@@ -35,6 +35,11 @@ public class GetActiveConfigurationsJob extends HandlerJob {
     }
 
     @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    @Override
     public void execute() {
         logger.debug("executing GetActiveConfigurationsJob id: {}", responseObserver.hashCode());
 

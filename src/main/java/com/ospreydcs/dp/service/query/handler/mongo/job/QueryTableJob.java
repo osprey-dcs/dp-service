@@ -34,6 +34,11 @@ public class QueryTableJob extends HandlerJob {
         this.dispatcher = new QueryTableDispatcher(responseObserver, this.request, telemetry);
     }
 
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
     /** See {@code QueryDataJob.execute()} for the db-stage and finally-completion rationale. */
     public void execute() {
         logger.debug("executing QueryTableJob id: {}", this.responseObserver.hashCode());

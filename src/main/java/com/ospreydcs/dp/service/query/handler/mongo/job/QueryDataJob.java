@@ -6,6 +6,7 @@ import com.ospreydcs.dp.service.common.handler.HandlerJob;
 import com.ospreydcs.dp.service.query.handler.QueryTelemetry;
 import com.ospreydcs.dp.service.query.handler.mongo.client.MongoQueryClientInterface;
 import com.ospreydcs.dp.service.query.handler.mongo.dispatch.QueryDataAbstractDispatcher;
+import com.ospreydcs.dp.service.query.handler.mongo.dispatch.QueryDataBidiStreamDispatcher;
 import io.grpc.stub.StreamObserver;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -33,6 +34,24 @@ public class QueryDataJob extends HandlerJob {
         this.responseObserver = responseObserver;
         this.mongoClient = mongoClient;
         this.telemetry = telemetry;
+    }
+
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return responseObserver;
+    }
+
+    /**
+     * Closes the cursor a {@code queryDataBidiStream} dispatcher keeps across calls (issue #320).
+     * Nothing else would: the dispatcher closes it when it is exhausted or when the client
+     * cancels or half-closes, and the call the worker is about to end with a status does neither.
+     * The other dispatchers hold no cursor once {@code execute()} has returned.
+     */
+    @Override
+    protected void releaseOnFailure() {
+        if (dispatcher instanceof QueryDataBidiStreamDispatcher bidiDispatcher) {
+            bidiDispatcher.close();
+        }
     }
 
     /**

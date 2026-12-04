@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.annotation.handler.mongo.job;
 
+import io.grpc.stub.StreamObserver;
 import com.mongodb.client.MongoCursor;
 import com.ospreydcs.dp.grpc.v1.annotation.DataBlock;
 import com.ospreydcs.dp.grpc.v1.common.CalculationsSpec;
@@ -89,6 +90,11 @@ public abstract class ExportDataJobBase extends HandlerJob {
             CalculationsDocument calculationsDocument,
             Map<String, CalculationsSpec.ColumnNameList> frameColumnNamesMap,
             String serverFilePath);
+
+    @Override
+    protected StreamObserver<?> responseObserver() {
+        return handlerRequest.responseObserver;
+    }
 
     /**
      * This is the common driver for the export job class hierarchy.  It retrieves the dataset and calculations objects
