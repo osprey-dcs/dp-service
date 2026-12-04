@@ -279,7 +279,7 @@ Costs, accepted:
 - **The remaining race is not closed.** A send that passed `safeToSendResponse()` before the
   flag was set can still reach the call after the status. Closing it means serializing every
   send on each monitor with its shutdown, which is a change to both monitors' send paths and
-  not to failure handling (Out of scope).
+  not to failure handling (osprey-dcs/dp-service#340).
 
 **A throw while handling one subscription message ends the subscription.** This is a behavior
 change for `EventMonitorSubscribeDataResponseJob`: today the message is dropped and the
@@ -488,7 +488,7 @@ Package-private, static methods, no state.
 - **Serializing the sends on `SourceMonitor` and `EventMonitor` with their shutdown.** Finding 4
   and D7: the check in `safeToSendResponse()` and the send are not one step, so a send can
   reach a call another thread has just closed, and two workers can be inside one observer.
-  Existing behavior, narrowed as far as failure handling can narrow it. No ticket yet; file one.
+  Existing behavior, narrowed as far as failure handling can narrow it. osprey-dcs/dp-service#340.
 - **`subscribeData`'s reject and error responses do not complete the stream or release the
   monitor** (`IngestionServiceImpl.sendSubscribeDataResponseReject()` calls only `onNext`).
   Existing behavior, noticed during triage, not changed here. No ticket yet; file one if the
