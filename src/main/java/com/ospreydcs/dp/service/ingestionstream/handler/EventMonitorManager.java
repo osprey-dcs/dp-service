@@ -48,6 +48,16 @@ public class EventMonitorManager {
         }
     }
 
+    /** The number of monitors under management; for tests. */
+    int monitorCount() {
+        readLock.lock();
+        try {
+            return monitors.size();
+        } finally {
+            readLock.unlock();
+        }
+    }
+
     private void removeEventMonitor(EventMonitor eventMonitor) {
 
         if (shutdownRequested.get()) {
