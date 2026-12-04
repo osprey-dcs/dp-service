@@ -563,6 +563,14 @@ Recorded in the implementation PR, as the workflow asks.
   the flag, and the client is sent a reject and an error. The end-to-end test failed that way on
   every run made by itself. The waiting `SubscribeDataEventJob` is now the only reporter in that
   state; after the first response the job is enqueued as before.
+- **The same holds for an exceptional first response** (second PR #341 review). `onNext()` has
+  always released the latch and enqueued a job for the ingestion service's reject, the usual way
+  a subscription fails (a PV not in the archive), with the same two reporters; the defect is
+  older than this ticket and D10 cited it as the model. Measured against an ingestion stub that
+  rejects: 29 of 30 subscriptions were sent a reject and then an error. `onNext()` now enqueues
+  no job for that first response. Its test starts the subscriptions one at a time: started
+  together they occupy the workers, the second reporter's job waits in the queue until the
+  reject has shut the monitor down, and the test passes without the fix.
 - **The discard path guards its steps with `catch (Throwable)`** and sends a fatal error to the
   exit hook (PR #341 review), as the worker's catch does; it caught `RuntimeException` only.
 - **Each regression test was run with the fix disabled** (the worker's release and status steps,

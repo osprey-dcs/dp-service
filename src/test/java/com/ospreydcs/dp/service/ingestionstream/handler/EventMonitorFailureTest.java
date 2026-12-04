@@ -1,10 +1,13 @@
 package com.ospreydcs.dp.service.ingestionstream.handler;
 
 import com.ospreydcs.dp.grpc.v1.common.ExceptionalResult;
+import com.ospreydcs.dp.grpc.v1.ingestion.DpIngestionServiceGrpc;
+import com.ospreydcs.dp.grpc.v1.ingestion.SubscribeDataRequest;
 import com.ospreydcs.dp.grpc.v1.ingestion.SubscribeDataResponse;
 import com.ospreydcs.dp.grpc.v1.ingestionstream.SubscribeDataEventRequest;
 import com.ospreydcs.dp.grpc.v1.ingestionstream.SubscribeDataEventResponse;
 import com.ospreydcs.dp.service.common.grpc.FakeServerCallStreamObserver;
+import com.ospreydcs.dp.service.ingest.service.IngestionServiceImpl;
 import com.ospreydcs.dp.service.ingest.utility.IngestionServiceClientUtility;
 import com.ospreydcs.dp.service.ingestionstream.handler.job.EventMonitorSubscribeDataResponseJob;
 import com.ospreydcs.dp.service.ingestionstream.handler.model.EventMonitorSubscribeDataResponseObserver;
@@ -12,7 +15,11 @@ import com.ospreydcs.dp.service.ingestionstream.handler.monitor.EventMonitor;
 import io.grpc.Grpc;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.ManagedChannel;
+import io.grpc.Server;
 import io.grpc.Status;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -238,5 +245,75 @@ public class EventMonitorFailureTest {
                 ExceptionalResult.ExceptionalResultStatus.RESULT_STATUS_REJECT,
                 observer.messages.get(0).getExceptionalResult().getExceptionalResultStatus());
         assertNull(observer.error);
+    }
+
+    /**
+     * The internal call is answered, with a reject: what the ingestion service sends for a PV it
+     * does not hold, and the usual way a subscription fails. The same rule as above, on the third
+     * callback: the waiting job sends the reject and {@code onNext()} enqueues no job for that
+     * first response. It did until the second PR #341 review, and 29 of 30 such subscriptions
+     * were sent a reject and then an error. Several subscriptions here, because one alone could
+     * pass by luck.
+     */
+    @Test
+    public void testSubscriptionWhoseInternalCallIsRejectedIsToldOnce() throws Exception {
+        final String rejectMessage = "PV names not found in archive: [junk]";
+        final String serverName = InProcessServerBuilder.generateName();
+        final Server ingestionService = InProcessServerBuilder.forName(serverName)
+                .addService(new DpIngestionServiceGrpc.DpIngestionServiceImplBase() {
+                    @Override
+                    public StreamObserver<SubscribeDataRequest> subscribeData(
+                            StreamObserver<SubscribeDataResponse> responseObserver) {
+                        return new StreamObserver<>() {
+                            @Override
+                            public void onNext(SubscribeDataRequest request) {
+                                // as SubscribeDataJob does: the reject, and the call left open
+                                IngestionServiceImpl.sendSubscribeDataResponseReject(rejectMessage, responseObserver);
+                            }
+
+                            @Override
+                            public void onError(Throwable throwable) {
+                            }
+
+                            @Override
+                            public void onCompleted() {
+                                responseObserver.onCompleted();
+                            }
+                        };
+                    }
+                })
+                .build()
+                .start();
+        final ManagedChannel channel = InProcessChannelBuilder.forName(serverName).build();
+        final IngestionStreamHandler rejectedHandler = new IngestionStreamHandler(channel);
+        assertTrue(rejectedHandler.init());
+        try {
+            // One at a time, so that a worker is idle to take a second reporter's job at once.
+            // Started together, the subscriptions occupy the workers, that job waits in the queue
+            // until the reject has shut the monitor down, and the test passes without the fix.
+            for (int i = 0; i < 10; i++) {
+                final FakeServerCallStreamObserver<SubscribeDataEventResponse> observer =
+                        new FakeServerCallStreamObserver<>();
+                rejectedHandler.handleSubscribeDataEvent(
+                        SubscribeDataEventRequest.newBuilder()
+                                .setNewSubscription(SubscribeDataEventRequest.NewSubscription.getDefaultInstance())
+                                .build(),
+                        observer);
+                await("the end of the client's stream", () -> observer.completed);
+                // a second reporter's send comes within a few milliseconds of the first
+                Thread.sleep(100);
+                assertEquals("subscription " + i + ": the client is told once", 1, observer.messages.size());
+                final ExceptionalResult result = observer.messages.get(0).getExceptionalResult();
+                assertEquals(
+                        ExceptionalResult.ExceptionalResultStatus.RESULT_STATUS_REJECT,
+                        result.getExceptionalResultStatus());
+                assertEquals(rejectMessage, result.getMessage());
+                assertNull(observer.error);
+            }
+        } finally {
+            rejectedHandler.fini();
+            channel.shutdownNow();
+            ingestionService.shutdownNow();
+        }
     }
 }

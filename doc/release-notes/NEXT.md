@@ -587,6 +587,9 @@ Related fixes in the same change:
 - A `subscribeDataEvent` request whose internal subscription to the ingestion service fails
   outright (the ingestion service is still starting, for example) is rejected at once. It held a
   worker for a minute.
+- A `subscribeDataEvent` request that the ingestion service rejects (a PV that is not in the
+  archive, for example) is answered once, with the reject. It was usually followed by a second
+  message, an error with the same text.
 - A `subscribeData` or `subscribeDataEvent` request that fails while being set up no longer
   leaves its subscription registered.
 

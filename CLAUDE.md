@@ -161,12 +161,19 @@ with the gRPC status `INTERNAL` (`JobFailureResponder`, `common/handler`). The i
   `EventMonitorSubscribeDataResponseObserver.onError()` and `onCompleted()` record the error and
   count `ackLatch` down. Only `onNext()` did, so a stream that ended before its first response
   (the readiness gate's `UNAVAILABLE`, or since #320 a failed `SubscribeDataJob`) held an
-  ingestion-stream worker for a minute. **While that wait is pending they enqueue no error job**:
-  the waiting `SubscribeDataEventJob` sends the reject and is the only reporter. With both, two
-  workers passed the monitor's send gate together and the subscriber got a reject and an error
-  for one failure (PR #341 review; `testSubscriptionWhoseInternalCallFailsIsRejectedPromptly`
-  failed on every run made by itself and passed with its class, so run a new test both ways).
-  After the first response nobody is waiting and the error job is enqueued as before.
+  ingestion-stream worker for a minute. **While that wait is pending they enqueue no error job,
+  and neither does `onNext()` for a first response that is an exceptional result** (the
+  ingestion service's reject for a PV it does not hold, the usual failure): the waiting
+  `SubscribeDataEventJob` sends the reject and is the only reporter. With both, two workers
+  passed the monitor's send gate together and the subscriber got a reject and an error for one
+  failure (PR #341 reviews; measured at 29 of 30 rejected subscriptions). All three callbacks go
+  through `releaseAckWaitIfPending()`; a new way for that stream to fail before its first
+  response owes the same. After the first response nobody is waiting and the job is enqueued as
+  before. **Both tests of this depend on a worker being idle to take the second reporter's
+  job**: `testSubscriptionWhoseInternalCallFailsIsRejectedPromptly` failed on every run made by
+  itself and passed with its class, and `testSubscriptionWhoseInternalCallIsRejectedIsToldOnce`
+  passed without the fix until its subscriptions were started one at a time. Run a new test of
+  a race both ways, and with the fix removed.
 - **No new metric.** In a deployed service these are `grpc_status="INTERNAL"` on gRPC's own
   server metrics (`doc/metrics.md`). The query jobs still mark `dp.outcome=error` before they
   rethrow, once.
