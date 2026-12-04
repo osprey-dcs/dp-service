@@ -72,8 +72,8 @@ So the call itself records whether it has been closed. A second close is refused
 exception and does not reach the client. `onError()` on a cancelled call does not throw, unlike
 `onNext()` (#326), so no cancellation check is needed before it.
 
-Not measured: a description longer than the client's metadata limit (see D4), and `onError()`
-racing another thread's `onNext()` on the same observer (see D6 for the bidi stream and D7 for
+A description longer than the client's metadata limit was measured during the implementation
+(see D4). Not measured: `onError()` racing another thread's `onNext()` on the same observer (see D6 for the bidi stream and D7 for
 the subscriptions, where it is the likelier case).
 
 ### 4. Three job types have more than a stream to end
@@ -122,8 +122,10 @@ outcome defaults to `error` and is recorded in a `finally`.
 is exhausted, or by `QueryDataBidiStreamRequestObserver`'s `onError()` and `onCompleted()`, which
 gRPC calls when the client cancels or half-closes. A call that hangs today is therefore cleaned
 up when the client gives up and cancels. When the *server* closes a call, grpc-java does not
-call the request observer (from the library's source as remembered, not measured; Task 6
-measures it), so a call the worker ends with a status would leave the cursor, and on a
+call the request observer (measured during the implementation on grpc 1.65.1 over Netty: a bidi
+call the server ends with `onError()`, the client not having half-closed, makes neither
+`onError()` nor `onCompleted()` on the request observer;
+`testServerSideCloseOfABidiCallDoesNotReachTheRequestObserver`), so a call the worker ends with a status would leave the cursor, and on a
 multi-class request its session, open until the server times it out. `close()` on the dispatcher
 also dereferences `mongoCursor` without a null test (`QueryDataBidiStreamDispatcher.java:200`).
 
@@ -187,9 +189,13 @@ does).
   nothing new in kind. The redactor is there because a driver exception can quote a connection
   string (#316).
 - The status description travels in the response trailers, and a client refuses trailers over
-  its metadata limit (8 KiB by default in grpc-java; from the documentation, not measured here).
-  An oversized description would turn the status the client was meant to read into a different
-  failure. Task 6 measures it.
+  its metadata limit (8 KiB by default in grpc-java). An oversized description turns the status
+  the client was meant to read into a different failure. Measured during the implementation
+  (grpc 1.65.1, Netty both ends): a 100,000-character ASCII description, and equally one of
+  1,024 euro signs, reaches the client as
+  `INTERNAL: RST_STREAM closed stream. HTTP/2 error code: PROTOCOL_ERROR`. The code is still
+  `INTERNAL`, by coincidence of what the client reports for a reset stream, and nothing of what
+  failed arrives. Both are pinned as tests in `JobFailureResponderTest`.
 - **The bound is on bytes, not characters.** gRPC percent-encodes the description
   (`grpc-message`): every byte outside printable ASCII becomes three. A three-byte character
   therefore costs nine bytes in the trailer, and 1,024 of them would be 9,216, over the limit
@@ -516,13 +522,42 @@ Package-private, static methods, no state.
 
 ## Open risks
 
-- **The description limit (D4) is from documentation**, and Task 6 measures it. If a client
-  fails differently than expected on an oversized trailer, the cut already keeps this change
-  clear of it; the measurement is to record the reason for the constant.
-- **That a server-side close does not reach the bidi request observer (finding 6) is from
-  memory of the library**, and Task 6 measures it. The hook is correct either way.
 - **The status waits for an `EventMonitor`'s teardown (D7)**, up to 10 s if both schedulers are
-  busy. If that shows up in the tests, the teardown after the flag can move behind the status;
-  the flag cannot.
+  busy. It did not show in the tests. If it shows in use, the teardown after the flag can move
+  behind the status; the flag cannot.
 - **The bidi race (D6) and the remaining subscription race (D7)** are accepted without a test,
   since each needs two threads inside one observer at a chosen moment.
+
+The two risks that rested on documentation or memory, the description limit and the bidi request
+observer, were measured during the implementation; see D4 and finding 6.
+
+## Departures from the plan as merged
+
+Recorded in the implementation PR, as the workflow asks.
+
+- **The handler-level tests assert on a fake observer, not on a client's
+  `StatusRuntimeException`** (Task 6). `JobFailureThroughHandlersTest` builds each production
+  handler over a client that throws and asserts that `INTERNAL` was sent to a
+  `FakeServerCallStreamObserver` within 10 s. What a real call does with that status is
+  `JobFailureResponderTest`'s subject, against a Netty server, so a second real server per
+  handler would have shown nothing more.
+- **The measurements are tests, not one-off runs.** Task 6 asked for the oversized cases to be
+  run once with the cut removed. They are permanent tests that send the uncut description
+  directly, so the reason for the constant fails loudly if gRPC's limit changes.
+- **`subscribeDataEvent`'s job-throws test enqueues the message job directly** on a real
+  `IngestionStreamHandler`, with an `EventMonitor` whose message handling throws. The monitor's
+  removal from its manager is asserted in a separate case on `EventMonitorManager`, which gained
+  a package-private `monitorCount()` for it.
+- **`IngestionStreamHandlerInterface` gained `terminateEventMonitorWithoutCompleting()`**, and
+  `EventMonitor` an `initiateShutdownWithoutCompleting()` beside `initiateShutdown()`:
+  `EventMonitorSubscribeDataResponseJob` holds only the monitor, which reaches its manager
+  through the handler.
+- **An end-to-end `subscribeDataEvent` test** the plan did not list: a request against an
+  ingestion endpoint nothing listens on is answered once and its stream ended. It pins that the
+  two paths which now answer (the job's reject and the queued error job) do not both send. It
+  passes without the latch fix, since the client was always answered by the queued job; the two
+  observer tests are what pin the latch.
+- **Each regression test was run with the fix disabled** (the worker's release and status steps,
+  and the latch release). 11 failed, each by its own timeout or missing step, and none for
+  another reason. The bidi cursor close was disabled separately and its test failed on the
+  missing `close()`.

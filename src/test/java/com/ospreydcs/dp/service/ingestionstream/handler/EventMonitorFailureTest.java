@@ -208,7 +208,10 @@ public class EventMonitorFailureTest {
 
     /**
      * End to end: the internal {@code subscribeData} call fails at once, and the client is told
-     * and its stream ended well inside the minute the worker used to wait on the latch.
+     * once and its stream ended. Two paths now answer, the job's reject and the queued error job,
+     * and the second must find the monitor shut down. This does not pin the released latch: the
+     * client was answered promptly before that too, by the queued job on another worker, while
+     * the first worker waited out the minute. The two tests above pin the latch.
      */
     @Test
     public void testSubscriptionWhoseInternalCallFailsIsRejectedPromptly() throws Exception {

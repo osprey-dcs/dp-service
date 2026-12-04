@@ -41,8 +41,8 @@ public class AnnotationValidationUtility {
      * Validates a required ObjectId-typed request field: present (non-blank) and parseable as an
      * ObjectId. A malformed id is a client mistake, rejected with a precise message (#248 plan
      * D11); unvalidated, it would throw IllegalArgumentException from the ObjectId constructor
-     * inside the worker thread, where QueueHandlerBase swallows it and the caller's stream hangs
-     * with no response. Every get/delete/patch job over an id-keyed entity must call this before
+     * inside the worker thread and escape the job: the caller gets a bare INTERNAL status (#320;
+     * before that, no response at all) where it is owed a reject. Every get/delete/patch job over an id-keyed entity must call this before
      * touching the mongo client.
      *
      * @param fieldName the request-qualified field name for messages, e.g. "GetDataSetRequest.dataSetId"
@@ -250,7 +250,7 @@ public class AnnotationValidationUtility {
 
         // The frame's timestamp count is the row axis every column must match. A shorter column
         // otherwise fails during tabular export assembly with an unchecked
-        // IndexOutOfBoundsException that QueueHandlerBase swallows, hanging the caller's stream
+        // IndexOutOfBoundsException that escapes the job (a hang before #320, a bare INTERNAL since)
         // (#248 plan finding 5) — so the count check is mandatory for every column type, legacy
         // included. Guaranteed >= 1 by the timestamp checks above.
         final int sampleCount = new DataTimestampsUtility.DataTimestampsModel(

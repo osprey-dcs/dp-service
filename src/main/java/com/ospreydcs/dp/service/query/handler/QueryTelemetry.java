@@ -250,8 +250,8 @@ public class QueryTelemetry {
      * <p>Distinct from {@link #markError()} only in intent -- both record {@code outcome=error} --
      * but the call site is what matters: this one is the {@code catch} in each query job, and it
      * exists because {@code outcome} defaults to {@code success}. Without it, the escape documented
-     * throughout CLAUDE.md (the worker swallows the throwable, the dispatcher never answers, and
-     * the caller's stream hangs until it times out) was recorded in
+     * throughout CLAUDE.md (the dispatcher never answers, and the caller's stream hung until it
+     * timed out; since #320 the worker ends it with {@code INTERNAL}) was recorded in
      * {@code dp.query.requests} as a <em>success</em>, with a full set of stage histograms. The
      * error rate stayed flat for precisely the requests that failed hardest, which is the one
      * reading an operator cannot afford to have wrong.
