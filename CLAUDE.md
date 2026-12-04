@@ -152,15 +152,21 @@ with the gRPC status `INTERNAL` (`JobFailureResponder`, `common/handler`). The i
   nothing of what failed. It passes through `SecretRedactor`, whose userinfo pattern is greedy
   and can redact more of a free-form message than the credentials; that is the safe direction.
 - **A discarded job gets the same two steps, with `UNAVAILABLE`.** `enqueueJob()` on an interrupt
-  calls `discarded()`, `releaseOnFailure()` and the responder, in that order. It happens only
-  during shutdown, so the request was never attempted and a retry is correct.
+  calls `discarded()`, `releaseOnFailure()` and the responder, in that order, each step under
+  `catch (Throwable)` as on the worker, with a fatal error going to the exit hook. It happens
+  only during shutdown, so the request was never attempted and a retry is correct.
 - **A throw while handling one `subscribeDataEvent` message ends the subscription.** Before, the
   message was dropped and the subscription went on with a gap the client could not see.
 - **An error on the internal `subscribeData` stream releases the acknowledgment wait.**
   `EventMonitorSubscribeDataResponseObserver.onError()` and `onCompleted()` record the error and
   count `ackLatch` down. Only `onNext()` did, so a stream that ended before its first response
   (the readiness gate's `UNAVAILABLE`, or since #320 a failed `SubscribeDataJob`) held an
-  ingestion-stream worker for a minute.
+  ingestion-stream worker for a minute. **While that wait is pending they enqueue no error job**:
+  the waiting `SubscribeDataEventJob` sends the reject and is the only reporter. With both, two
+  workers passed the monitor's send gate together and the subscriber got a reject and an error
+  for one failure (PR #341 review; `testSubscriptionWhoseInternalCallFailsIsRejectedPromptly`
+  failed on every run made by itself and passed with its class, so run a new test both ways).
+  After the first response nobody is waiting and the error job is enqueued as before.
 - **No new metric.** In a deployed service these are `grpc_status="INTERNAL"` on gRPC's own
   server metrics (`doc/metrics.md`). The query jobs still mark `dp.outcome=error` before they
   rethrow, once.

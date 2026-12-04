@@ -553,10 +553,18 @@ Recorded in the implementation PR, as the workflow asks.
   `EventMonitorSubscribeDataResponseJob` holds only the monitor, which reaches its manager
   through the handler.
 - **An end-to-end `subscribeDataEvent` test** the plan did not list: a request against an
-  ingestion endpoint nothing listens on is answered once and its stream ended. It pins that the
-  two paths which now answer (the job's reject and the queued error job) do not both send. It
-  passes without the latch fix, since the client was always answered by the queued job; the two
-  observer tests are what pin the latch.
+  ingestion endpoint nothing listens on is answered once, with the waiting job's reject, and its
+  stream ended. It passes without the latch fix, since the client was then answered once by the
+  queued job; the two observer tests are what pin the latch.
+- **D10 enqueues no error job while the acknowledgment is awaited** (PR #341 review). The plan
+  had `onError()` and `onCompleted()` count the latch down and then enqueue their job as before,
+  with the client "answered once, by whichever of two paths runs first". With the latch released
+  the two paths run at once on two workers, both pass `safeToSendResponse()` before either sets
+  the flag, and the client is sent a reject and an error. The end-to-end test failed that way on
+  every run made by itself. The waiting `SubscribeDataEventJob` is now the only reporter in that
+  state; after the first response the job is enqueued as before.
+- **The discard path guards its steps with `catch (Throwable)`** and sends a fatal error to the
+  exit hook (PR #341 review), as the worker's catch does; it caught `RuntimeException` only.
 - **Each regression test was run with the fix disabled** (the worker's release and status steps,
   and the latch release). 11 failed, each by its own timeout or missing step, and none for
   another reason. The bidi cursor close was disabled separately and its test failed on the

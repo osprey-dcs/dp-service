@@ -1,5 +1,6 @@
 package com.ospreydcs.dp.service.ingestionstream.handler;
 
+import com.ospreydcs.dp.grpc.v1.common.ExceptionalResult;
 import com.ospreydcs.dp.grpc.v1.ingestion.SubscribeDataResponse;
 import com.ospreydcs.dp.grpc.v1.ingestionstream.SubscribeDataEventRequest;
 import com.ospreydcs.dp.grpc.v1.ingestionstream.SubscribeDataEventResponse;
@@ -208,10 +209,13 @@ public class EventMonitorFailureTest {
 
     /**
      * End to end: the internal {@code subscribeData} call fails at once, and the client is told
-     * once and its stream ended. Two paths now answer, the job's reject and the queued error job,
-     * and the second must find the monitor shut down. This does not pin the released latch: the
-     * client was answered promptly before that too, by the queued job on another worker, while
-     * the first worker waited out the minute. The two tests above pin the latch.
+     * once, by the reject of the job that was waiting for the acknowledgment, and its stream
+     * ended. The internal observer enqueues no error job while that wait is pending: when it did
+     * (until the PR #341 review), the two ran at once on two workers and the client was sent a
+     * reject and an error, which this test showed on every run made by itself and on none made
+     * with the rest of the class. This does not pin the released latch: without it the client is
+     * still answered once and promptly, by the queued job, while the first worker waits out the
+     * minute. The two tests above pin the latch.
      */
     @Test
     public void testSubscriptionWhoseInternalCallFailsIsRejectedPromptly() throws Exception {
@@ -229,6 +233,10 @@ public class EventMonitorFailureTest {
         assertTrue("took " + elapsedMillis + " ms", elapsedMillis < 10_000);
         assertEquals("the client is told once", 1, observer.messages.size());
         assertTrue(observer.messages.get(0).hasExceptionalResult());
+        assertEquals(
+                "the waiting job's reject, not the error of a queued job",
+                ExceptionalResult.ExceptionalResultStatus.RESULT_STATUS_REJECT,
+                observer.messages.get(0).getExceptionalResult().getExceptionalResultStatus());
         assertNull(observer.error);
     }
 }

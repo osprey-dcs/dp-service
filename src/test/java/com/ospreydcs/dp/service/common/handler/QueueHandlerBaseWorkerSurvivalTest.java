@@ -232,7 +232,7 @@ public class QueueHandlerBaseWorkerSurvivalTest {
         final FakeServerCallStreamObserver<Object> observer = new FakeServerCallStreamObserver<>();
         final List<String> steps = new CopyOnWriteArrayList<>();
         private final Throwable toThrow;
-        RuntimeException fromRelease = null;
+        Throwable fromRelease = null;
 
         CallerJob(Throwable toThrow) {
             this.toThrow = toThrow;
@@ -253,8 +253,11 @@ public class QueueHandlerBaseWorkerSurvivalTest {
         @Override
         protected void releaseOnFailure() {
             steps.add("release");
+            if (fromRelease instanceof Error error) {
+                throw error;
+            }
             if (fromRelease != null) {
-                throw fromRelease;
+                throw (RuntimeException) fromRelease;
             }
         }
 
@@ -337,6 +340,33 @@ public class QueueHandlerBaseWorkerSurvivalTest {
      */
     @Test
     public void testDiscardedJobIsReleasedAndItsCallerSentUnavailable() throws InterruptedException {
+        discardAndAssertUnavailable(new CallerJob(new IllegalStateException("never runs")));
+        assertTrue(handler.fatalErrors.isEmpty());
+    }
+
+    /**
+     * The discard path guards its steps against {@code Throwable}, as the worker does (PR #341
+     * review). It caught {@code RuntimeException} only, so an {@code Error} from the release hook
+     * skipped the status.
+     */
+    @Test
+    public void testDiscardedJobWhoseReleaseThrowsAnErrorIsStillSentUnavailable() throws InterruptedException {
+        final CallerJob discarded = new CallerJob(new IllegalStateException("never runs"));
+        discarded.fromRelease = new AssertionError("simulated failure releasing");
+        discardAndAssertUnavailable(discarded);
+        assertTrue(handler.fatalErrors.isEmpty());
+    }
+
+    /** A fatal error from a discard step ends the process, as on a worker. */
+    @Test
+    public void testFatalErrorWhileDiscardingGoesToTheExitHook() throws InterruptedException {
+        final CallerJob discarded = new CallerJob(new IllegalStateException("never runs"));
+        discarded.fromRelease = new OutOfMemoryError("simulated");
+        discardAndAssertUnavailable(discarded);
+        assertEquals(1, handler.fatalErrors.size());
+    }
+
+    private void discardAndAssertUnavailable(CallerJob discarded) throws InterruptedException {
         // occupy the only worker, then fill the queue's single slot, so a third enqueue blocks
         final CountDownLatch release = new CountDownLatch(1);
         final CountDownLatch running = new CountDownLatch(1);
@@ -360,7 +390,6 @@ public class QueueHandlerBaseWorkerSurvivalTest {
         assertTrue(running.await(10, TimeUnit.SECONDS));
         handler.submit(new MarkerJob());
 
-        final CallerJob discarded = new CallerJob(new IllegalStateException("never runs"));
         final boolean[] interruptRestored = new boolean[1];
         final Thread enqueuer = new Thread(() -> {
             handler.submit(discarded);

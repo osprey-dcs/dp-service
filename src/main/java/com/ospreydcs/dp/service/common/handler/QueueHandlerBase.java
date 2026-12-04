@@ -92,17 +92,22 @@ public abstract class QueueHandlerBase {
                 // account for the request.
                 try {
                     job.discarded();
-                } catch (RuntimeException ex) {
-                    logger.error("error recording discarded job telemetry: {}", ex.getMessage(), ex);
+                } catch (Throwable ex) {
+                    reportDiscardStepFailure(job, "recording discarded job telemetry", ex);
                 }
                 try {
                     job.releaseOnFailure();
-                } catch (RuntimeException ex) {
-                    logger.error("error releasing discarded job: {}", ex.getMessage(), ex);
+                } catch (Throwable ex) {
+                    reportDiscardStepFailure(job, "releasing discarded job", ex);
                 }
                 final JobFailureResponder.Outcome outcome = JobFailureResponder.respondDiscarded(job);
                 logger.info("discarded {} id: {}: {}",
                         job.getClass().getSimpleName(), jobId, describeOutcome(outcome, "UNAVAILABLE"));
+            } catch (Throwable ex) {
+                // the log calls, or a fatal error out of the responder
+                if (isFatal(ex)) {
+                    reportFatalAndExit(job, ex);
+                }
             } finally {
                 Thread.currentThread().interrupt();
             }
@@ -221,6 +226,29 @@ public abstract class QueueHandlerBase {
                 reportFatalAndExit(job, respondFailure);
             }
             // non-fatal: dropped, the worker continues
+        }
+    }
+
+    /**
+     * Reports a throw from one step of discarding a job, so that the steps after it still run
+     * (PR #341 review). {@code Throwable}, as on the worker: the steps are job code, and an
+     * {@code Error} out of one would otherwise skip the status. For most job types gRPC would then
+     * close the call itself, since the enqueueing thread is that call's; for
+     * {@code EventMonitorSubscribeDataResponseJob} it is not, and the subscriber would be told
+     * nothing. A fatal error ends the process, as on a worker.
+     */
+    private void reportDiscardStepFailure(HandlerJob job, String step, Throwable failure) {
+        if (isFatal(failure)) {
+            reportFatalAndExit(job, failure);
+            return;
+        }
+        try {
+            logger.error("error {}: {}", step, failure.toString(), failure);
+        } catch (Throwable reportingFailure) {
+            if (isFatal(reportingFailure)) {
+                reportFatalAndExit(job, reportingFailure);
+            }
+            // non-fatal: dropped, the remaining steps still run
         }
     }
 

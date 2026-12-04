@@ -3,6 +3,7 @@ package com.ospreydcs.dp.service.common.grpc;
 import io.grpc.stub.ServerCallStreamObserver;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,10 +20,12 @@ public class FakeServerCallStreamObserver<T> extends ServerCallStreamObserver<T>
     public final AtomicBoolean cancelled = new AtomicBoolean(false);
     public final AtomicReference<Runnable> onReady = new AtomicReference<>();
     public final AtomicReference<Runnable> onCancel = new AtomicReference<>();
-    public final List<T> messages = new ArrayList<>();
-    public int sentWhileNotReady = 0;
-    public boolean completed = false;
-    public Throwable error = null;
+    /** Synchronized: written by handler workers and read by the test thread. */
+    public final List<T> messages = Collections.synchronizedList(new ArrayList<>());
+    public volatile int sentWhileNotReady = 0;
+    /** Volatile, like {@link #error}: tests poll both from another thread than the writer's. */
+    public volatile boolean completed = false;
+    public volatile Throwable error = null;
 
     /** Called on every onNext, after the message is recorded; a hook for tests to flip readiness. */
     private Runnable afterNext = () -> { };
