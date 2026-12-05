@@ -28,6 +28,7 @@ person cutting the release has any reason to re-read.
 - [Services bind their port before initializing, and serve gRPC health (Issue #293)](#services-bind-their-port-before-initializing-and-serve-grpc-health-issue-293)
 - [A serving service leaves when the schema is being migrated (Issue #331)](#a-serving-service-leaves-when-the-schema-is-being-migrated-issue-331)
 - [A request that fails inside the service is answered with a status (Issue #320)](#a-request-that-fails-inside-the-service-is-answered-with-a-status-issue-320)
+- [The query response size setting takes effect (Issue #322)](#the-query-response-size-setting-takes-effect-issue-322)
 - [Cutting the release](#cutting-the-release)
 
 ---
@@ -600,6 +601,36 @@ saying what the caller was sent; the old wording, "job dropped without dispatchi
 update any log alert that matched it.
 
 No configuration, schema, or API definition changes.
+
+---
+
+## The query response size setting takes effect (Issue #322)
+
+The query service limits the size of each response message it sends. The documented setting for
+that limit, `DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES`
+(`QueryHandler.outgoingMessageSizeLimitBytes`), has never been read. Since it was added, the query
+service has taken the limit from `DP_GRPC_SERVER_INCOMING_MESSAGE_SIZE_LIMIT_BYTES`, the size of
+message a server accepts. The query service now reads its own setting. Both defaults are
+4,096,000 bytes, so a deployment that sets neither variable sees no change.
+
+**This changes behavior for a deployment that sets either variable:**
+
+| The deployment sets | Before | Now |
+|---|---|---|
+| `DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES` | Ignored | Limits query response messages |
+| `DP_GRPC_SERVER_INCOMING_MESSAGE_SIZE_LIMIT_BYTES` | Also set the query response limit | Limits incoming messages only |
+
+There is no fallback from one setting to the other.
+
+- **If you raised the incoming limit** to ingest large data frames, query responses return to
+  4,096,000 bytes unless you also set the outgoing limit. A stored bucket larger than the outgoing
+  limit cannot be returned by `queryData`, `queryDataStream`, `queryDataBidiStream`,
+  `queryBuckets` or `queryBucketsStream`: the request gets an error response saying the bucket
+  exceeds the maximum message size. If your archive holds such buckets, set the outgoing limit to
+  the value the incoming limit has now.
+- **If you set the outgoing limit**, it now applies. Check that every client can receive a
+  message of that size: a gRPC client's default inbound limit is 4 MiB (4,194,304 bytes), and a
+  client sent a larger message fails the call with `RESOURCE_EXHAUSTED`.
 
 ---
 

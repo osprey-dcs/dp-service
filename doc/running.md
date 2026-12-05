@@ -356,7 +356,7 @@ Below is the list of environment variables referenced in the project's `applicat
 - `DP_GRPC_CLIENT_KEEP_ALIVE_TIME_SECONDS` : gRPC client keepalive time in seconds (default: `45`)
 - `DP_GRPC_CLIENT_KEEP_ALIVE_TIMEOUT_SECONDS` : gRPC client keepalive timeout in seconds (default: `20`)
 - `DP_GRPC_CLIENT_KEEP_ALIVE_WITHOUT_CALLS` : gRPC client keepalive without calls (default: `true`)
-- `DP_GRPC_SERVER_INCOMING_MESSAGE_SIZE_LIMIT_BYTES` : gRPC incoming message size limit in bytes (default: `4096000`)
+- `DP_GRPC_SERVER_INCOMING_MESSAGE_SIZE_LIMIT_BYTES` : gRPC incoming message size limit in bytes (default: `4096000`). It does not set the size of query responses; see `DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES`.
 - `DP_GRPC_SERVER_KEEP_ALIVE_TIME_SECONDS` : gRPC server keepalive time in seconds (default: `60`)
 - `DP_GRPC_SERVER_KEEP_ALIVE_TIMEOUT_SECONDS` : gRPC server keepalive timeout in seconds (default: `20`)
 - `DP_GRPC_SERVER_PERMIT_KEEP_ALIVE_TIME_SECONDS` : gRPC server permit-keepalive time in seconds (default: `30`)
@@ -373,7 +373,7 @@ Below is the list of environment variables referenced in the project's `applicat
 - `DP_QUERY_SERVER_PORT` : Query Service gRPC port (default: `50052`)
 - `DP_QUERY_SERVER_METRICS_PORT` : Query Service Prometheus metrics port (default: `9465`)
 - `DP_QUERY_HANDLER_NUM_WORKERS` : Number of query handler worker threads (default: `7`)
-- `DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES` : Query handler outgoing message size limit (default: `4096000`)
+- `DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES` : Byte budget for each query response message (default: `4096000`). It must fit what clients are configured to receive (a gRPC client's default inbound limit is 4 MiB), and a stored bucket larger than it cannot be returned by the bucket queries.
 - `DP_QUERY_HANDLER_SLOW_QUERY_LOG_THRESHOLD_MILLIS` : Slow query log threshold in ms; `0` logs every query, negative disables (default: `1000`)
 - `DP_QUERY_HANDLER_QUERY_V2_DEFAULT_PAGE_SIZE` : Default page size for the Query API V2 methods when the request's limit is unset (default: `10000`)
 - `DP_QUERY_HANDLER_QUERY_V2_MAX_PAGE_SIZE` : Maximum page size for the Query API V2 methods; a larger requested limit is clamped (default: `100000`)

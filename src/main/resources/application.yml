@@ -63,7 +63,8 @@ GrpcClient:
 # GrpcServer: General settings for running gRPC servers.
 GrpcServer:
 
-  # GrpcServer.maxMessageSizeBytesIncoming: Limit on incoming gRPC message size in bytes, enforced by gRPC framework.
+  # GrpcServer.incomingMessageSizeLimitBytes: Limit on incoming gRPC message size in bytes, enforced by gRPC framework.
+  # It does not set the size of query responses; that is QueryHandler.outgoingMessageSizeLimitBytes.
   incomingMessageSizeLimitBytes: ${DP_GRPC_SERVER_INCOMING_MESSAGE_SIZE_LIMIT_BYTES:4096000}
 
   # GrpcServer.keepAliveTimeSeconds: Sets the time (in seconds) without read activity before a keepalive ping is sent.
@@ -173,7 +174,9 @@ QueryHandler:
 
   # QueryHandler.outgoingMessageSizeLimitBytes: Limit on outgoing gRPC message size in bytes, applied by query handler.
   # gRPC framework only controls incoming message size, outgoing message size is unlimited, so we are adding this to
-  # control the size of messages for query responses.
+  # control the size of messages for query responses. It must fit what clients are configured to receive: a gRPC
+  # client's default inbound limit is 4 MiB (4194304), so raising this means raising every client's limit first.
+  # A stored bucket larger than this value cannot be returned by the bucket queries, which report it as an error.
   outgoingMessageSizeLimitBytes: ${DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES:4096000}
 
   # QueryHandler.queryV2DefaultPageSize: Default page size (result objects per page) for Query API V2
