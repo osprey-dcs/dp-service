@@ -176,7 +176,9 @@ QueryHandler:
   # gRPC framework only controls incoming message size, outgoing message size is unlimited, so we are adding this to
   # control the size of messages for query responses. It must fit what clients are configured to receive: a gRPC
   # client's default inbound limit is 4 MiB (4194304), so raising this means raising every client's limit first.
-  # A stored bucket larger than this value cannot be returned by the bucket queries, which report it as an error.
+  # The paged and streaming query methods split a result into messages of at most this size. What cannot be split
+  # is reported as an error: a whole queryTable result larger than this value, a single stored bucket larger than
+  # it (the bucket queries), or a single row larger than it (querySamples and querySamplesStream).
   outgoingMessageSizeLimitBytes: ${DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES:4096000}
 
   # QueryHandler.queryV2DefaultPageSize: Default page size (result objects per page) for Query API V2

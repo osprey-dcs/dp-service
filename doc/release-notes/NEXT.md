@@ -623,11 +623,21 @@ message a server accepts. The query service now reads its own setting. Both defa
 There is no fallback from one setting to the other.
 
 - **If you raised the incoming limit** to ingest large data frames, query responses return to
-  4,096,000 bytes unless you also set the outgoing limit. A stored bucket larger than the outgoing
-  limit cannot be returned by `queryData`, `queryDataStream`, `queryDataBidiStream`,
-  `queryBuckets` or `queryBucketsStream`: the request gets an error response saying the bucket
-  exceeds the maximum message size. If your archive holds such buckets, set the outgoing limit to
-  the value the incoming limit has now.
+  4,096,000 bytes unless you also set the outgoing limit. To keep the behavior you have now, set
+  the outgoing limit to the value the incoming limit has. Without that:
+  - **`queryTable` fails for any result larger than the outgoing limit**, with the error "result
+    exceeds gRPC message size limit". The limit applies to the whole table, which is returned in
+    one message and cannot be paged, so this needs no unusual data: a table between 4,096,000
+    bytes and your incoming limit succeeded before and is an error now. The remedy other than
+    raising the limit is a narrower request (fewer PVs or a shorter time range).
+  - A stored bucket larger than the outgoing limit cannot be returned by `queryData`,
+    `queryDataStream`, `queryDataBidiStream`, `queryBuckets` or `queryBucketsStream`: the request
+    gets an error response saying the bucket exceeds the message size limit.
+  - `querySamples` and `querySamplesStream` report an error for a single row (one timestamp across
+    every requested PV) larger than the outgoing limit. That takes a very wide request or very
+    large values.
+  - The paged and streaming methods otherwise return the same data in smaller messages, so a
+    query takes more pages or stream messages than it did.
 - **If you set the outgoing limit**, it now applies. Check that every client can receive a
   message of that size: a gRPC client's default inbound limit is 4 MiB (4,194,304 bytes), and a
   client sent a larger message fails the call with `RESOURCE_EXHAUSTED`.
