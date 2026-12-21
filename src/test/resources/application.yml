@@ -56,6 +56,7 @@ Buckets:
 # QueryHandler: Query Service request handler settings (Query API V2 paging/resolution limits).
 # Mirrors the main application.yml keys so tests exercise the same defaults; see that file for docs.
 QueryHandler:
+  outgoingMessageSizeLimitBytes: ${DP_QUERY_HANDLER_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES:4096000}
   queryV2DefaultPageSize: ${DP_QUERY_HANDLER_QUERY_V2_DEFAULT_PAGE_SIZE:10000}
   queryV2MaxPageSize: ${DP_QUERY_HANDLER_QUERY_V2_MAX_PAGE_SIZE:100000}
   queryV2MaxResolvedPvCount: ${DP_QUERY_HANDLER_QUERY_V2_MAX_RESOLVED_PV_COUNT:10000}

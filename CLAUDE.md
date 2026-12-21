@@ -835,6 +835,12 @@ The record being updated is excluded from the check via `Filters.ne(clientActiva
   `SecretRedactor` (`common/config`): it strips URI userinfo from any value and blanks values under
   secret-named keys. `SecretRedactorTest` captures the configuration manager's real log output at
   debug level, so a new log line there that skips the redactor fails it.
+- **Test a configuration key with a value its neighbours do not have (#322).** The query response
+  byte budget read `GrpcServer.incomingMessageSizeLimitBytes` from #104 until #322 and no test saw
+  it, because both keys default to 4,096,000. `QueryHandler.outgoingMessageSizeLimitBytes` is now
+  the only source, with no fallback to the incoming key (`MongoQueryHandlerOutgoingLimitConfigTest`).
+  It is a paging boundary on the paged and streaming methods and a hard ceiling on a whole
+  `queryTable` result.
 - Integration tests located in `integration.<service>` packages
 - Follow existing patterns for protobuf ↔ MongoDB document conversion
 - Result objects use `ResultStatus` class with `isError` (Boolean) and `msg` (String) fields

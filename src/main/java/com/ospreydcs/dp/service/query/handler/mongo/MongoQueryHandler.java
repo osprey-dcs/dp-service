@@ -27,7 +27,9 @@ public class MongoQueryHandler extends QueueHandlerBase implements QueryHandlerI
     // configuration
     public static final String CFG_KEY_NUM_WORKERS = "QueryHandler.numWorkers";
     public static final int DEFAULT_NUM_WORKERS = 7;
-    private static final String CFG_KEY_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES = "GrpcServer.incomingMessageSizeLimitBytes";
+    // The query handler's own key, not GrpcServer.incomingMessageSizeLimitBytes, which it read from
+    // #104 until #322: that limit is what a server accepts, this one must fit what clients receive.
+    private static final String CFG_KEY_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES = "QueryHandler.outgoingMessageSizeLimitBytes";
     private static final int DEFAULT_OUTGOING_MESSAGE_SIZE_LIMIT_BYTES = 4_096_000;
 
     // Query API V2 paging / resolution limits (Q7/Q10)
